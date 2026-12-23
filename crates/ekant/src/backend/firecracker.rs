@@ -85,7 +85,44 @@ impl FirecrackerBackend {
     }
 
     fn saved_dir(&self, name: &str) -> PathBuf {
+        if name.starts_with(FORK_PREFIX)
+            && let Some(root) = self.fork_root()
+            && root.join(name).exists()
+        {
+            return root.join(name);
+        }
         self.config.work_dir.join(SAVED_DIR).join(name)
+    }
+
+    /// Where a fork's short-lived snapshot goes. In memory (`/dev/shm`) when
+    /// there is room, because writing the VM's memory there takes a fraction
+    /// of the time a disk takes, and the copies then map it straight from
+    /// memory.
+    fn fork_root(&self) -> Option<PathBuf> {
+        use std::hash::{Hash, Hasher};
+        let shm = Path::new("/dev/shm");
+        if !shm.is_dir() {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.config.work_dir.hash(&mut h);
+        Some(shm.join(format!("ekant-{:016x}", h.finish())))
+    }
+
+    /// Picks the fork snapshot's folder: memory if it can hold the VM's
+    /// memory with room to spare, the work dir otherwise.
+    fn fork_has_room(&self, memory_mb: u32) -> bool {
+        let Ok(c) = std::ffi::CString::new("/dev/shm") else {
+            return false;
+        };
+        // SAFETY: statvfs(3) on a valid path into a zeroed struct.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return false;
+        }
+        let free = st.f_bavail as u64 * st.f_frsize as u64;
+        // Memory plus the disk's used blocks plus a margin.
+        free > (memory_mb as u64 + 1024) * 1024 * 1024
     }
 
     async fn read_meta(&self, name: &str) -> Result<TemplateInfo, BackendError> {
@@ -415,10 +452,13 @@ impl Backend for FirecrackerBackend {
             }
         }
         // Forks that did not finish.
-        if let Ok(mut entries) = tokio::fs::read_dir(self.config.work_dir.join(SAVED_DIR)).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                if entry.file_name().to_string_lossy().starts_with(FORK_PREFIX) {
-                    let _ = tokio::fs::remove_dir_all(entry.path()).await;
+        let roots = [Some(self.config.work_dir.join(SAVED_DIR)), self.fork_root()];
+        for root in roots.into_iter().flatten() {
+            if let Ok(mut entries) = tokio::fs::read_dir(root).await {
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    if entry.file_name().to_string_lossy().starts_with(FORK_PREFIX) {
+                        let _ = tokio::fs::remove_dir_all(entry.path()).await;
+                    }
                 }
             }
         }
@@ -493,7 +533,10 @@ impl Backend for FirecrackerBackend {
             .await
             .get(id)
             .ok_or_else(|| BackendError::Transport(format!("no VM for {id}")))?;
-        let target = self.saved_dir(name);
+        let target = match self.fork_root() {
+            Some(root) if name.starts_with(FORK_PREFIX) && self.fork_has_room(memory_mb) => root.join(name),
+            _ => self.config.work_dir.join(SAVED_DIR).join(name),
+        };
         if target.exists() {
             return Err(BackendError::Unsupported(format!(
                 "a template named {name} already exists"
