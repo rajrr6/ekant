@@ -475,6 +475,20 @@ impl Manager {
         }
     }
 
+    /// Stops every process in the sandbox but its agent, for example after a
+    /// fork bomb. Returns how many were stopped.
+    pub async fn kill_all(&self, id: &str) -> Result<u32, ManagerError> {
+        self.ensure_ready(id).await?;
+        match self.backend.call(id, &Request::KillAll, SHORT_CALL).await? {
+            Response::Killed { processes } => {
+                tracing::info!(id, processes, "stopped every process in the sandbox");
+                Ok(processes)
+            }
+            Response::Error { message } => Err(ManagerError::Agent(message)),
+            other => Err(unexpected(other)),
+        }
+    }
+
     pub async fn destroy(&self, id: &str) -> Result<(), ManagerError> {
         if self.sandboxes.lock().await.remove(id).is_none() {
             return Err(ManagerError::NotFound(id.to_string()));

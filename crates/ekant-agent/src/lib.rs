@@ -50,7 +50,31 @@ pub fn handle(req: Request) -> Response {
             Ok(data) => Response::File { data },
             Err(message) => Response::Error { message },
         },
+        Request::KillAll => Response::Killed { processes: kill_all() },
     }
+}
+
+/// Sends SIGKILL to every process except PID 1 and this one. Needs no new
+/// process or thread, so it works even when the sandbox is out of them.
+pub fn kill_all() -> u32 {
+    let me = std::process::id();
+    let mut killed = 0;
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid <= 1 || pid == me {
+            continue;
+        }
+        // SAFETY: kill(2) with a plain pid and signal.
+        if unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) } == 0 {
+            killed += 1;
+        }
+    }
+    killed
 }
 
 #[derive(Default)]
@@ -59,10 +83,20 @@ struct Captured {
     truncated: bool,
 }
 
-fn spawn_reader<R: Read + Send + 'static>(mut pipe: R, done: mpsc::Sender<()>) -> Arc<Mutex<Captured>> {
+const OUT_OF_PROCESSES: &str = "the sandbox is out of processes; stop some or kill them all";
+
+/// Starts a helper thread, or reports that the sandbox has no room for one.
+fn helper<F: FnOnce() + Send + 'static>(f: F) -> Result<(), String> {
+    thread::Builder::new()
+        .spawn(f)
+        .map(|_| ())
+        .map_err(|_| OUT_OF_PROCESSES.to_string())
+}
+
+fn spawn_reader<R: Read + Send + 'static>(mut pipe: R, done: mpsc::Sender<()>) -> Result<Arc<Mutex<Captured>>, String> {
     let out = Arc::new(Mutex::new(Captured::default()));
     let sink = Arc::clone(&out);
-    thread::spawn(move || {
+    helper(move || {
         let mut buf = [0u8; 16 * 1024];
         loop {
             match pipe.read(&mut buf) {
@@ -80,8 +114,8 @@ fn spawn_reader<R: Read + Send + 'static>(mut pipe: R, done: mpsc::Sender<()>) -
             }
         }
         let _ = done.send(());
-    });
-    out
+    })?;
+    Ok(out)
 }
 
 pub fn exec(r: ExecRequest) -> Result<ExecResult, String> {
@@ -104,25 +138,40 @@ pub fn exec(r: ExecRequest) -> Result<ExecResult, String> {
     if let Some(cwd) = &r.cwd {
         cmd.current_dir(cwd);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("could not start {program}: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.raw_os_error() == Some(libc::EAGAIN) {
+            format!("could not start {program}: {OUT_OF_PROCESSES}")
+        } else {
+            format!("could not start {program}: {e}")
+        }
+    })?;
     let pgid = child.id() as libc::pid_t;
+    // If a helper thread cannot start, stop the command rather than leave it
+    // running unwatched.
+    let kill_group = |e: String| {
+        // SAFETY: kill(2) with a negative pid signals the process group.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        e
+    };
 
     if let (Some(input), Some(mut stdin)) = (r.stdin, child.stdin.take()) {
-        thread::spawn(move || {
+        helper(move || {
             let _ = stdin.write_all(&input);
-        });
+        })
+        .map_err(kill_group)?;
     }
     let (done_tx, done_rx) = mpsc::channel();
-    let stdout = spawn_reader(child.stdout.take().expect("piped"), done_tx.clone());
-    let stderr = spawn_reader(child.stderr.take().expect("piped"), done_tx);
+    let stdout = spawn_reader(child.stdout.take().expect("piped"), done_tx.clone()).map_err(kill_group)?;
+    let stderr = spawn_reader(child.stderr.take().expect("piped"), done_tx).map_err(kill_group)?;
 
     let deadline = started + Duration::from_millis(r.timeout_ms.max(1));
     // Wait on a helper thread so the result comes back the moment the
     // command exits, with no polling delay.
     let (status_tx, status_rx) = mpsc::channel();
-    thread::spawn(move || {
+    helper(move || {
         let _ = status_tx.send(child.wait());
-    });
+    })
+    .map_err(kill_group)?;
     let left = deadline.saturating_duration_since(Instant::now());
     let (status, timed_out) = match status_rx.recv_timeout(left) {
         Ok(status) => (status, false),

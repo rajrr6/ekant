@@ -34,6 +34,7 @@ pub fn router(state: AppState) -> Router {
         .route("/sandboxes", post(create).get(list))
         .route("/sandboxes/{id}", get(get_one).delete(destroy))
         .route("/sandboxes/{id}/exec", post(exec))
+        .route("/sandboxes/{id}/kill", post(kill_all))
         .route("/sandboxes/{id}/files", get(read_file).put(write_file))
         .route("/sandboxes/{id}/network", get(get_network).put(set_network))
         .route("/sandboxes/{id}/network/log", get(network_log))
@@ -129,6 +130,10 @@ async fn get_one(State(state): State<AppState>, Path(id): Path<String>) -> Resul
 async fn destroy(State(state): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     state.manager.destroy(&id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn kill_all(State(state): State<AppState>, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(json!({ "killed": state.manager.kill_all(&id).await? })))
 }
 
 async fn get_network(State(state): State<AppState>, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
