@@ -93,7 +93,8 @@ pub fn spawn(target: Target) {
             match conn {
                 Ok(client) => {
                     let target = target.clone();
-                    thread::spawn(move || {
+                    // With no room for a thread, the connection is dropped.
+                    let _ = thread::Builder::new().spawn(move || {
                         if let Err(e) = forward(client, &target) {
                             eprintln!("ekant-agent: outbound connection: {e}");
                         }
@@ -114,11 +115,11 @@ fn forward(client: TcpStream, target: &Target) -> io::Result<()> {
         shutdown_write,
     } = upstream;
     let mut client_read = client.try_clone()?;
-    let up = thread::spawn(move || {
+    let up = thread::Builder::new().spawn(move || {
         let _ = io::copy(&mut client_read, &mut write);
         let _ = write.flush();
         shutdown_write();
-    });
+    })?;
     let mut client_write = client.try_clone()?;
     let _ = io::copy(&mut read, &mut client_write);
     let _ = client.shutdown(Shutdown::Write);

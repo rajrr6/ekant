@@ -169,6 +169,54 @@ fn mount(source: &str, target: &str, fstype: &str, flags: libc::c_ulong, data: &
     }
 }
 
+/// A connection stream that can be split into a reader and a writer.
+trait Conn: io::Read + io::Write + Send + Sized + 'static {
+    fn split(&self) -> io::Result<Self>;
+}
+
+impl Conn for std::os::unix::net::UnixStream {
+    fn split(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+}
+
+impl Conn for File {
+    fn split(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+}
+
+fn serve_conn<C: Conn>(stream: C) {
+    let writer = match stream.split() {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("ekant-agent: {e}");
+            return;
+        }
+    };
+    if let Err(e) = ekant_agent::serve_one(stream, writer) {
+        eprintln!("ekant-agent: connection: {e}");
+    }
+}
+
+/// Serves a connection on its own thread. When the sandbox is out of
+/// processes and no thread can start, serves it right here instead, so the
+/// agent keeps answering (and can kill everything) under a fork bomb.
+fn serve_in_thread<C: Conn>(stream: C) {
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(stream)));
+    let theirs = std::sync::Arc::clone(&slot);
+    let spawned = thread::Builder::new().spawn(move || {
+        if let Some(s) = theirs.lock().ok().and_then(|mut g| g.take()) {
+            serve_conn(s);
+        }
+    });
+    if spawned.is_err()
+        && let Some(s) = slot.lock().ok().and_then(|mut g| g.take())
+    {
+        serve_conn(s);
+    }
+}
+
 fn serve_unix(path: &str) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
@@ -185,18 +233,7 @@ fn serve_unix(path: &str) -> io::Result<()> {
                 continue;
             }
         };
-        thread::spawn(move || {
-            let writer = match stream.try_clone() {
-                Ok(w) => w,
-                Err(e) => {
-                    eprintln!("ekant-agent: {e}");
-                    return;
-                }
-            };
-            if let Err(e) = ekant_agent::serve_one(stream, writer) {
-                eprintln!("ekant-agent: connection: {e}");
-            }
-        });
+        serve_in_thread(stream);
     }
     Ok(())
 }
@@ -231,17 +268,6 @@ fn serve_vsock(port: u32) -> io::Result<()> {
         }
         // SAFETY: accept4 returned a fresh descriptor that we now own.
         let stream = unsafe { File::from_raw_fd(conn) };
-        thread::spawn(move || {
-            let writer = match stream.try_clone() {
-                Ok(w) => w,
-                Err(e) => {
-                    eprintln!("ekant-agent: {e}");
-                    return;
-                }
-            };
-            if let Err(e) = ekant_agent::serve_one(stream, writer) {
-                eprintln!("ekant-agent: connection: {e}");
-            }
-        });
+        serve_in_thread(stream);
     }
 }

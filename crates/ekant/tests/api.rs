@@ -47,6 +47,10 @@ impl Backend for InProcess {
         if !self.live.lock().unwrap().contains(id) {
             return Err(BackendError::Transport("gone".into()));
         }
+        // Here the "sandbox" is this test process: never kill everything.
+        if matches!(req, AgentRequest::KillAll) {
+            return Ok(AgentResponse::Killed { processes: 0 });
+        }
         let req = req.clone();
         Ok(tokio::task::spawn_blocking(move || ekant_agent::handle(req))
             .await
@@ -425,5 +429,16 @@ async fn network_rules_need_a_backend_with_network() {
     let (status, _) = send(&app, "GET", &format!("/v1/sandboxes/{id}/network"), None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = send(&app, "GET", "/v1/sandboxes/sb_missing/network/log", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn kill_all_route() {
+    let (app, _, _) = setup(Limits::default());
+    let id = new_sandbox(&app).await;
+    let (status, body) = send(&app, "POST", &format!("/v1/sandboxes/{id}/kill"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["killed"], 0);
+    let (status, _) = send(&app, "POST", "/v1/sandboxes/sb_missing/kill", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }

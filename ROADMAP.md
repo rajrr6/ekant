@@ -12,7 +12,7 @@ Ekant grows in eight phases. Each one ends with tests in CI.
    with rules in the style of [Dwarpal](https://github.com/rajrr6/dwarpal):
    calls allowed by domain, method and path, API keys added on the way out
    so the code never sees them, and every call logged.
-4. **Red-team demo**: an agent inside a sandbox tries to leak a secret and
+4. **Red-team demo** (done): an agent inside a sandbox tries to leak a secret and
    reach blocked sites, and every attempt is stopped and logged.
 5. **Pause, resume and fork**: save a running VM, copy it, and start new
    sandboxes from saved templates.

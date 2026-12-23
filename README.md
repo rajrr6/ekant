@@ -6,10 +6,10 @@ Linux with KVM, or a Docker container for development. Your agent creates a
 sandbox, runs commands, moves files in and out, and throws it away, all
 through one small HTTP API on your own hardware.
 
-> Status: early. Phases 1 to 3 of the [roadmap](ROADMAP.md) are done: the
+> Status: early. Phases 1 to 4 of the [roadmap](ROADMAP.md) are done: the
 > core sandbox, both backends, the API, snapshot starts, a warm pool, a
-> benchmark, and network rules, with end-to-end tests in CI that boot real
-> microVMs. SDKs come next.
+> benchmark, network rules and a [red-team demo](docs/REDTEAM.md), with
+> end-to-end tests in CI that boot real microVMs. Forks and SDKs come next.
 
 ## Why
 
@@ -141,6 +141,7 @@ All routes under `/v1` need `Authorization: Bearer <key>`.
 | `GET` | `/v1/sandboxes/{id}` | One sandbox. |
 | `DELETE` | `/v1/sandboxes/{id}` | Remove now. |
 | `POST` | `/v1/sandboxes/{id}/exec` | Run a command. Body: `cmd`, `env`, `cwd`, `stdin`, `timeout_secs`. |
+| `POST` | `/v1/sandboxes/{id}/kill` | Stop every process in the sandbox, for example after a fork bomb. |
 | `PUT` | `/v1/sandboxes/{id}/files?path=/abs/path&mode=755` | Write the request body to a file (up to 64 MiB). |
 | `GET` | `/v1/sandboxes/{id}/files?path=/abs/path` | Read a file. |
 | `PUT` | `/v1/sandboxes/{id}/network` | Replace the [network rules](docs/NETWORK.md). |
@@ -159,7 +160,9 @@ fails inside the sandbox, 429 when the sandbox limit is reached.
 - Sandboxes have no network device. Outbound HTTP and HTTPS go only through
   the host's proxy, under rules per sandbox; private addresses, including
   cloud metadata, are refused unless you allow them. Secrets stay on the
-  host. See [docs/NETWORK.md](docs/NETWORK.md).
+  host. See [docs/NETWORK.md](docs/NETWORK.md), and
+  [docs/REDTEAM.md](docs/REDTEAM.md) for 13 attacks tried in CI on every
+  change.
 - The API listens on `127.0.0.1` by default and
   refuses to start without an API key unless you pass `--no-auth`, which
   only works on a loopback address.

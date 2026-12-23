@@ -11,7 +11,7 @@ use std::io::{self, BufRead, Write};
 use serde::{Deserialize, Serialize};
 
 /// Protocol version. The agent reports it in [`Response::Pong`].
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// vsock port the agent listens on inside a microVM.
 pub const AGENT_VSOCK_PORT: u32 = 1024;
@@ -54,6 +54,8 @@ pub enum Request {
     ReadFile {
         path: String,
     },
+    /// Stops every process in the sandbox except the agent itself.
+    KillAll,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -83,6 +85,9 @@ pub enum Response {
     File {
         #[serde(with = "b64")]
         data: Vec<u8>,
+    },
+    Killed {
+        processes: u32,
     },
     Error {
         message: String,

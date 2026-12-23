@@ -59,6 +59,7 @@ jobs:
         run: |
           export EKANT_AGENT_PATH="$PWD/target/$MUSL/release/ekant-agent"
           cargo test --locked -p ekant --test backends docker -- --nocapture --test-threads 1
+          EKANT_REDTEAM_REPORT="$GITHUB_STEP_SUMMARY" cargo test --locked -p ekant --test redteam red_team_docker -- --nocapture
       - name: Benchmark
         run: |
           cargo build --release --locked -p ekant
@@ -100,6 +101,7 @@ jobs:
           export EKANT_KERNEL="$PWD/.firecracker/vmlinux"
           export EKANT_ROOTFS="$PWD/.firecracker/rootfs.ext4"
           cargo test --locked -p ekant --test backends firecracker_backend -- --nocapture
+          EKANT_REDTEAM_REPORT="$GITHUB_STEP_SUMMARY" cargo test --locked -p ekant --test redteam red_team_firecracker -- --nocapture
       - name: Benchmark Ekant
         run: |
           cargo build --release --locked -p ekant
