@@ -3,6 +3,7 @@
 
 pub mod docker;
 pub mod firecracker;
+pub mod jail;
 
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 
 pub use docker::{DockerBackend, DockerConfig};
 pub use firecracker::{FirecrackerBackend, FirecrackerConfig};
+pub use jail::JailerConfig;
 
 /// What a caller asked for, after the manager has applied defaults and limits.
 #[derive(Debug, Clone, PartialEq)]

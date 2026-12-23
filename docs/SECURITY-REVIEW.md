@@ -68,11 +68,13 @@ below on every change.
   with the same kernel random state. Every new sandbox now gets fresh
   randomness from the host, and the tests check that forks read different
   bytes.
-- **Limit: no jailer yet.** Firecracker runs as the user who runs Ekant,
-  without Firecracker's `jailer` (chroot, separate user, cgroups). On
-  production hosts, run Ekant as a dedicated user that only has access to
-  `/dev/kvm` and its work folder. Built-in jailer support is the next
-  security item on the roadmap.
+- **Jailer.** With `--jailer`, each VM runs under Firecracker's `jailer`:
+  a chroot of its own, a user id of its own and a cgroup with CPU and
+  memory limits ([JAILER.md](JAILER.md)). CI checks the user, the root
+  folder and the cgroup of every jailed VM, and runs the red-team attacks
+  under it. Without `--jailer`, Firecracker runs as the user who runs
+  Ekant; then run Ekant as a dedicated user that only has access to
+  `/dev/kvm` and its work folder.
 
 ### Docker backend
 

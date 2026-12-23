@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use ekant::api::{AppState, router};
-use ekant::backend::{Backend, DockerBackend, DockerConfig, FirecrackerBackend, FirecrackerConfig};
+use ekant::backend::{Backend, DockerBackend, DockerConfig, FirecrackerBackend, FirecrackerConfig, JailerConfig};
 use ekant::bench::{self, BenchOptions};
 use ekant::cluster::{self, Cluster};
 use ekant::egress::EgressConfig;
@@ -146,6 +146,33 @@ struct BackendArgs {
     /// Firecracker: boot every VM from scratch instead of restoring a snapshot.
     #[arg(long)]
     no_snapshots: bool,
+
+    /// Firecracker: run every VM under this `jailer` binary (from the same
+    /// Firecracker release): its own root folder, its own user, its own
+    /// cgroup. Needs Ekant to run as root.
+    #[arg(long, env = "EKANT_JAILER_BIN")]
+    jailer: Option<PathBuf>,
+
+    /// Jailer: first user id for VMs; each running VM gets its own.
+    #[arg(long, default_value_t = 900_000)]
+    jailer_uid: u32,
+
+    /// Jailer: how many user ids VMs may use, which caps how many run at once.
+    #[arg(long, default_value_t = 10_000)]
+    jailer_uid_count: u32,
+
+    /// Jailer: group every VM runs as.
+    #[arg(long, default_value_t = 900_000)]
+    jailer_gid: u32,
+
+    /// Jailer: folder the jails are built in (default: <work-dir>/jail). Keep
+    /// it on the work dir's filesystem so snapshots are linked, not copied.
+    #[arg(long)]
+    jailer_chroot_base: Option<PathBuf>,
+
+    /// Jailer: do not put each VM in its own cgroup with CPU and memory limits.
+    #[arg(long)]
+    jailer_no_cgroups: bool,
 
     /// Size of a sandbox when the request does not give one.
     #[arg(long, default_value_t = 1)]
@@ -312,21 +339,60 @@ fn build_backend(args: BackendArgs) -> Result<Arc<dyn Backend>, String> {
             }
             std::fs::create_dir_all(&args.work_dir)
                 .map_err(|e| format!("could not create {}: {e}", args.work_dir.display()))?;
-            Arc::new(FirecrackerBackend::new(FirecrackerConfig {
-                // A bare name is looked up on PATH; anything with a slash is
-                // made absolute, because Firecracker runs in each sandbox's folder.
-                firecracker_bin: if args.firecracker_bin.components().count() > 1 {
-                    absolute(args.firecracker_bin)?
-                } else {
-                    args.firecracker_bin
-                },
+            let work_dir = absolute(args.work_dir)?;
+            // A bare name is looked up on PATH; anything with a slash is
+            // made absolute, because Firecracker runs in each sandbox's folder.
+            // The jailer needs a full path either way.
+            let firecracker_bin = if args.firecracker_bin.components().count() > 1 {
+                absolute(args.firecracker_bin)?
+            } else if args.jailer.is_some() {
+                find_on_path(&args.firecracker_bin)
+                    .ok_or_else(|| format!("{} not found on PATH", args.firecracker_bin.display()))?
+            } else {
+                args.firecracker_bin
+            };
+            let jailer = match args.jailer {
+                Some(bin) => {
+                    let jailer_bin = if bin.components().count() > 1 {
+                        absolute(bin)?
+                    } else {
+                        find_on_path(&bin).ok_or_else(|| format!("{} not found on PATH", bin.display()))?
+                    };
+                    Some(JailerConfig {
+                        jailer_bin,
+                        uid_start: args.jailer_uid,
+                        uid_count: args.jailer_uid_count,
+                        gid: args.jailer_gid,
+                        chroot_base: match args.jailer_chroot_base {
+                            Some(p) => absolute(p)?,
+                            None => work_dir.join("jail"),
+                        },
+                        cgroups: !args.jailer_no_cgroups,
+                    })
+                }
+                None => None,
+            };
+            let backend = FirecrackerBackend::new(FirecrackerConfig {
+                firecracker_bin,
                 kernel: absolute(kernel)?,
                 rootfs: absolute(rootfs)?,
-                work_dir: absolute(args.work_dir)?,
+                work_dir,
                 boot_timeout: Duration::from_secs(args.boot_timeout_secs),
                 snapshots: !args.no_snapshots,
-            }))
+                jailer,
+            });
+            backend.check_jail()?;
+            Arc::new(backend)
         }
+    })
+}
+
+/// Finds a bare program name on PATH.
+fn find_on_path(name: &std::path::Path) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(name))
+            .find(|p| p.is_file())
     })
 }
 

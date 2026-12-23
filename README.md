@@ -99,7 +99,7 @@ curl -s -H "$H" -X DELETE localhost:7070/v1/sandboxes/$ID
 Needs Linux with KVM (`/dev/kvm`).
 
 ```sh
-scripts/fetch-firecracker.sh .firecracker      # Firecracker binary and a guest kernel
+scripts/fetch-firecracker.sh .firecracker      # firecracker, jailer and a guest kernel
 sudo images/build-rootfs.sh \
   target/x86_64-unknown-linux-musl/release/ekant-agent .firecracker/rootfs.ext4 alpine:3.20
 
@@ -112,6 +112,10 @@ sudo images/build-rootfs.sh \
 
 `build-rootfs.sh` turns any container image into the VM's root filesystem,
 so a sandbox with Python is `images/build-rootfs.sh AGENT out.ext4 python:3.12-alpine`.
+
+On a production host, add `--jailer .firecracker/jailer` and run as root:
+each VM then runs under Firecracker's jailer, in its own root folder, as
+its own user, with CPU and memory limits ([docs/JAILER.md](docs/JAILER.md)).
 
 ## Performance
 
@@ -183,10 +187,11 @@ fails inside the sandbox, 429 when the sandbox limit is reached.
 - The API listens on `127.0.0.1` by default and
   refuses to start without an API key unless you pass `--no-auth`, which
   only works on a loopback address.
-- This release starts Firecracker directly, without its `jailer`. On
-  production hosts, run Ekant as a dedicated user with access only to
-  `/dev/kvm` and its work folder; built-in jailer support is next on the
-  roadmap.
+- With `--jailer`, every Firecracker VM runs under Firecracker's `jailer`:
+  its own folder as its root, its own unprivileged user and its own cgroup
+  with CPU and memory limits. Use it on production hosts; see
+  [docs/JAILER.md](docs/JAILER.md). Without it, run Ekant as a dedicated
+  user with access only to `/dev/kvm` and its work folder.
 - Use `--allow-image` to limit which images the Docker backend may pull.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for how the pieces fit together.

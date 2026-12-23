@@ -13,8 +13,10 @@
 //! paused for a moment, its memory, VM state and disk are saved, and new
 //! sandboxes restore from that, with every process still running.
 //!
-//! Needs Linux with KVM. For production, run Firecracker under its
-//! `jailer`; this backend starts it directly to keep setup small.
+//! Needs Linux with KVM. With a `jailer` configured, every VM runs under
+//! Firecracker's jailer: in its own folder as its root, as its own
+//! unprivileged user, in its own cgroup (see `jail.rs`). Without one,
+//! Firecracker runs directly as the user Ekant runs as.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -30,6 +32,7 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, OnceCell};
 
+use super::jail::{Jail, JailerConfig, link_or_copy, move_file};
 use super::{Backend, BackendError, FORK_PREFIX, SandboxSpec, TemplateInfo, check_id, check_template_name, exchange};
 
 /// Guest context id. Each VM has its own vsock device, so all can use 3.
@@ -52,6 +55,8 @@ pub struct FirecrackerConfig {
     pub boot_timeout: Duration,
     /// Restore sandboxes of the default size from a snapshot.
     pub snapshots: bool,
+    /// Run each VM under Firecracker's jailer. Needs root.
+    pub jailer: Option<JailerConfig>,
 }
 
 /// A paused VM's snapshot that new sandboxes of the same size start from.
@@ -68,11 +73,17 @@ pub struct FirecrackerBackend {
     /// CPUs and memory of each live VM, which a saved template keeps.
     sizes: Mutex<HashMap<String, (u32, u32)>>,
     template: OnceCell<Option<Template>>,
+    jail: Option<Jail>,
+    /// The kernel copy jails link to, made on first use.
+    kernel_copy: OnceCell<Result<(), String>>,
 }
 
 impl FirecrackerBackend {
     pub fn new(config: FirecrackerConfig) -> Self {
+        let jail = config.jailer.clone().map(|j| Jail::new(j, &config.firecracker_bin));
         Self {
+            jail,
+            kernel_copy: OnceCell::new(),
             config,
             vms: Mutex::new(HashMap::new()),
             sizes: Mutex::new(HashMap::new()),
@@ -80,8 +91,65 @@ impl FirecrackerBackend {
         }
     }
 
+    /// The folder holding a VM's files. Under the jailer it is the VM's
+    /// root folder.
     fn dir(&self, id: &str) -> PathBuf {
-        self.config.work_dir.join(id)
+        match &self.jail {
+            Some(j) => j.root(id),
+            None => self.config.work_dir.join(id),
+        }
+    }
+
+    /// The folder holding sandbox `id`'s files, for tests and tooling.
+    pub fn sandbox_dir(&self, id: &str) -> PathBuf {
+        self.dir(id)
+    }
+
+    /// The process id of sandbox `id`'s Firecracker.
+    pub async fn process_id(&self, id: &str) -> Option<u32> {
+        self.vms.lock().await.get(id).and_then(|c| c.id())
+    }
+
+    /// Whether VMs run under the jailer.
+    pub fn jailed(&self) -> bool {
+        self.jail.is_some()
+    }
+
+    /// Checks the jailer setup before the server starts.
+    pub fn check_jail(&self) -> Result<(), String> {
+        let Some(j) = &self.jail else {
+            return Ok(());
+        };
+        // SAFETY: geteuid(2) has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return Err("the jailer needs root; run Ekant as root or leave out --jailer".into());
+        }
+        if !self.config.firecracker_bin.is_absolute() {
+            return Err("with --jailer, --firecracker-bin must be a full path".into());
+        }
+        j.check_paths()
+    }
+
+    /// Copies the kernel once to a file every jail can link to.
+    async fn shared_kernel(&self, jail: &Jail) -> Result<PathBuf, BackendError> {
+        let copy = jail.kernel_copy();
+        self.kernel_copy
+            .get_or_init(|| async {
+                let tmp = copy.with_extension("tmp");
+                tokio::fs::create_dir_all(&jail.config.chroot_base)
+                    .await
+                    .and_then(|_| private_dir(&jail.config.chroot_base))
+                    .map_err(|e| e.to_string())?;
+                tokio::fs::copy(&self.config.kernel, &tmp)
+                    .await
+                    .map_err(|e| format!("could not copy the kernel: {e}"))?;
+                jail.share(&tmp).map_err(|e| e.to_string())?;
+                tokio::fs::rename(&tmp, &copy).await.map_err(|e| e.to_string())
+            })
+            .await
+            .clone()
+            .map_err(BackendError::Start)?;
+        Ok(copy)
     }
 
     fn saved_dir(&self, name: &str) -> PathBuf {
@@ -148,9 +216,14 @@ impl FirecrackerBackend {
     /// relative to the sandbox directory, which is Firecracker's working
     /// directory, so a snapshot taken from one VM can be restored in another.
     pub fn vm_config(&self, spec: &SandboxSpec) -> Value {
+        // A jailed VM sees only its own folder, where the kernel is linked.
+        let kernel = match &self.jail {
+            Some(_) => PathBuf::from("vmlinux"),
+            None => self.config.kernel.clone(),
+        };
         json!({
             "boot-source": {
-                "kernel_image_path": self.config.kernel,
+                "kernel_image_path": kernel,
                 "boot_args": "console=ttyS0 reboot=k panic=1 pci=off rw init=/sbin/ekant-agent",
             },
             "drives": [{
@@ -170,15 +243,30 @@ impl FirecrackerBackend {
         })
     }
 
-    async fn spawn(&self, dir: &Path, with_config: bool) -> Result<Child, BackendError> {
+    async fn spawn(&self, id: &str, cpus: u32, memory_mb: u32, with_config: bool) -> Result<Child, BackendError> {
+        let dir = self.dir(id);
         let start = |e: std::io::Error| BackendError::Start(e.to_string());
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(dir.join("firecracker.log"))
             .map_err(start)?;
-        let mut cmd = Command::new(&self.config.firecracker_bin);
-        cmd.current_dir(dir).arg("--api-sock").arg("api.sock");
+        let mut cmd = match &self.jail {
+            Some(j) => {
+                let uid = j.take_uid(id)?;
+                let mut cmd = Command::new(&j.config.jailer_bin);
+                cmd.args(j.args(id, &self.config.firecracker_bin, uid, cpus, memory_mb));
+                cmd
+            }
+            None => {
+                let mut cmd = Command::new(&self.config.firecracker_bin);
+                cmd.current_dir(&dir);
+                cmd
+            }
+        };
+        // Relative paths: the sandbox folder is Firecracker's working
+        // directory, or its root under the jailer.
+        cmd.arg("--api-sock").arg("api.sock");
         if with_config {
             cmd.arg("--config-file").arg("config.json");
         }
@@ -190,36 +278,78 @@ impl FirecrackerBackend {
             .map_err(|e| BackendError::Start(format!("could not run {}: {e}", self.config.firecracker_bin.display())))
     }
 
+    /// Readies a jail for VM `id`: links in the files it reads and hands
+    /// the ones it writes to its user.
+    async fn fill_jail(&self, id: &str, links: &[(&Path, &str)]) -> Result<(), BackendError> {
+        let Some(j) = &self.jail else {
+            return Ok(());
+        };
+        let fail = |e: std::io::Error| BackendError::Start(format!("could not set up the jail: {e}"));
+        let root = self.dir(id);
+        let uid = j.take_uid(id)?;
+        for (from, name) in links {
+            link_or_copy(from, &root.join(name)).await.map_err(fail)?;
+        }
+        j.give(&root.join("rootfs.ext4"), uid).map_err(fail)
+    }
+
     /// Creates the sandbox directory with its own copy of `rootfs`.
-    async fn prepare_dir(&self, dir: &Path, rootfs: &Path) -> Result<(), BackendError> {
-        let _ = tokio::fs::remove_dir_all(dir).await;
-        tokio::fs::create_dir_all(dir)
-            .await
-            .map_err(|e| BackendError::Start(e.to_string()))?;
+    async fn prepare_dir(&self, id: &str, rootfs: &Path) -> Result<(), BackendError> {
+        let dir = self.dir(id);
+        match &self.jail {
+            Some(j) => {
+                j.fresh_root(id).map_err(|e| BackendError::Start(e.to_string()))?;
+            }
+            None => {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                tokio::fs::create_dir_all(&dir)
+                    .await
+                    .map_err(|e| BackendError::Start(e.to_string()))?;
+            }
+        }
         copy_disk(rootfs, &dir.join("rootfs.ext4")).await
     }
 
-    async fn cold_boot(&self, dir: &Path, spec: &SandboxSpec) -> Result<Child, BackendError> {
-        self.prepare_dir(dir, &self.config.rootfs).await?;
+    async fn cold_boot(&self, id: &str, spec: &SandboxSpec) -> Result<Child, BackendError> {
+        let dir = self.dir(id);
+        self.prepare_dir(id, &self.config.rootfs).await?;
         let config = serde_json::to_vec_pretty(&self.vm_config(spec)).expect("valid json");
         tokio::fs::write(dir.join("config.json"), config)
             .await
             .map_err(|e| BackendError::Start(e.to_string()))?;
-        self.spawn(dir, true).await
+        if let Some(j) = &self.jail {
+            let kernel = self.shared_kernel(j).await?;
+            self.fill_jail(id, &[(&kernel, "vmlinux")]).await?;
+        }
+        self.spawn(id, spec.cpus, spec.memory_mb, true).await
     }
 
-    async fn restore(&self, dir: &Path, template: &Template) -> Result<Child, BackendError> {
-        self.prepare_dir(dir, &template.dir.join("rootfs.ext4")).await?;
+    async fn restore(&self, id: &str, template: &Template) -> Result<Child, BackendError> {
+        let dir = self.dir(id);
+        self.prepare_dir(id, &template.dir.join("rootfs.ext4")).await?;
         // Marks the directory as ours for cleanup_stale.
         tokio::fs::write(dir.join("config.json"), b"{}")
             .await
             .map_err(|e| BackendError::Start(e.to_string()))?;
-        let child = self.spawn(dir, false).await?;
+        // A jailed VM reads the snapshot through links in its own folder.
+        let (state, mem) = match &self.jail {
+            Some(_) => {
+                let state = template.dir.join("snapshot.state");
+                let mem = template.dir.join("snapshot.mem");
+                self.fill_jail(id, &[(&state, "snapshot.state"), (&mem, "snapshot.mem")])
+                    .await?;
+                (PathBuf::from("snapshot.state"), PathBuf::from("snapshot.mem"))
+            }
+            None => (template.dir.join("snapshot.state"), template.dir.join("snapshot.mem")),
+        };
+        let mut child = self.spawn(id, template.cpus, template.memory_mb, false).await?;
         let api = dir.join("api.sock");
-        wait_for_socket(&api, Duration::from_secs(5)).await?;
+        if let Err(e) = wait_for_api(&mut child, &api, Duration::from_secs(5)).await {
+            return Err(BackendError::Start(format!("{e}: {}", log_tail(&dir).await)));
+        }
         let body = json!({
-            "snapshot_path": template.dir.join("snapshot.state"),
-            "mem_backend": { "backend_type": "File", "backend_path": template.dir.join("snapshot.mem") },
+            "snapshot_path": state,
+            "mem_backend": { "backend_type": "File", "backend_path": mem },
             "resume_vm": true,
         });
         api_call(&api, "PUT", "/snapshot/load", &body)
@@ -254,9 +384,9 @@ impl FirecrackerBackend {
 
     /// Boots one VM of the default size, pauses it and snapshots it.
     async fn build_template(&self, spec: &SandboxSpec) -> Result<Template, BackendError> {
-        let dir = self.config.work_dir.join(TEMPLATE_DIR);
+        let dir = self.dir(TEMPLATE_DIR);
         let started = Instant::now();
-        let mut child = self.cold_boot(&dir, spec).await?;
+        let mut child = self.cold_boot(TEMPLATE_DIR, spec).await?;
         let result = async {
             self.wait_ready(&mut child, &dir).await?;
             let api = dir.join("api.sock");
@@ -276,13 +406,51 @@ impl FirecrackerBackend {
         }
         .await;
         let _ = child.kill().await;
+        let result = match (&self.jail, result) {
+            // Move the snapshot out of the jail to where every VM's jail links to.
+            (Some(j), Ok(())) => {
+                let target = self.config.work_dir.join(TEMPLATE_DIR);
+                let moved = self.export_snapshot(j, &dir, "snapshot", &target).await;
+                j.remove(TEMPLATE_DIR).await;
+                moved
+            }
+            (Some(j), Err(e)) => {
+                j.remove(TEMPLATE_DIR).await;
+                Err(e)
+            }
+            (None, r) => r,
+        };
         result?;
+        let dir = self.config.work_dir.join(TEMPLATE_DIR);
         tracing::info!(cpus = spec.cpus, memory_mb = spec.memory_mb, took = ?started.elapsed(), "snapshot template ready");
         Ok(Template {
             dir,
             cpus: spec.cpus,
             memory_mb: spec.memory_mb,
         })
+    }
+
+    /// Moves a snapshot a jailed VM wrote (`<stem>.state`, `<stem>.mem` and
+    /// its disk) out of its jail into `target`, as files every VM may read.
+    async fn export_snapshot(&self, j: &Jail, root: &Path, stem: &str, target: &Path) -> Result<(), BackendError> {
+        let fail = |e: std::io::Error| BackendError::Transport(format!("could not keep the snapshot: {e}"));
+        if stem == "snapshot" {
+            let _ = tokio::fs::remove_dir_all(target).await;
+        }
+        tokio::fs::create_dir_all(target).await.map_err(fail)?;
+        private_dir(target).map_err(fail)?;
+        for (from, to) in [
+            (format!("{stem}.state"), "snapshot.state"),
+            (format!("{stem}.mem"), "snapshot.mem"),
+        ] {
+            let to = target.join(to);
+            move_file(&root.join(from), &to).await.map_err(fail)?;
+            j.share(&to).map_err(fail)?;
+        }
+        if stem == "snapshot" {
+            copy_disk(&root.join("rootfs.ext4"), &target.join("rootfs.ext4")).await?;
+        }
+        Ok(())
     }
 
     fn template_for(&self, spec: &SandboxSpec) -> Option<Template> {
@@ -293,8 +461,8 @@ impl FirecrackerBackend {
     async fn start(&self, id: &str, spec: &SandboxSpec) -> Result<(), BackendError> {
         let dir = self.dir(id);
         let mut child = match self.template_for(spec) {
-            Some(t) => self.restore(&dir, &t).await?,
-            None => self.cold_boot(&dir, spec).await?,
+            Some(t) => self.restore(id, &t).await?,
+            None => self.cold_boot(id, spec).await?,
         };
         let ready = self.wait_ready(&mut child, &dir).await;
         self.vms.lock().await.insert(id.to_string(), child);
@@ -372,11 +540,16 @@ async fn call_dir(dir: &Path, req: &Request, timeout: Duration) -> Result<Respon
         .map_err(|_| BackendError::Timeout)?
 }
 
-/// Waits until something accepts connections on `path`. The socket file
-/// can appear a moment before Firecracker listens on it.
-async fn wait_for_socket(path: &Path, limit: Duration) -> Result<(), BackendError> {
+/// Waits until Firecracker accepts connections on its API socket `path`.
+/// The socket file can appear a moment before Firecracker listens on it.
+async fn wait_for_api(child: &mut Child, path: &Path, limit: Duration) -> Result<(), BackendError> {
     let deadline = Instant::now() + limit;
     while UnixStream::connect(path).await.is_err() {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(BackendError::Start(format!(
+                "firecracker exited ({status}) before its API was up"
+            )));
+        }
         if Instant::now() >= deadline {
             return Err(BackendError::Start(format!("{} did not appear", path.display())));
         }
@@ -458,6 +631,11 @@ impl Backend for FirecrackerBackend {
             let _ = std::fs::create_dir_all(&dir);
             let _ = private_dir(&dir);
         }
+        if let Some(j) = &self.jail {
+            let _ = std::fs::create_dir_all(&j.config.chroot_base);
+            let _ = private_dir(&j.config.chroot_base);
+            j.remove_stale().await;
+        }
         let Ok(mut entries) = tokio::fs::read_dir(&self.config.work_dir).await else {
             return;
         };
@@ -521,12 +699,7 @@ impl Backend for FirecrackerBackend {
     fn egress_socket(&self, id: &str) -> Option<PathBuf> {
         // Firecracker hands a guest's connection to host port N to
         // `<uds_path>_N` next to the vsock socket.
-        Some(
-            self.config
-                .work_dir
-                .join(id)
-                .join(format!("vsock.sock_{EGRESS_VSOCK_PORT}")),
-        )
+        Some(self.dir(id).join(format!("vsock.sock_{EGRESS_VSOCK_PORT}")))
     }
 
     async fn pause(&self, id: &str) -> Result<(), BackendError> {
@@ -550,8 +723,11 @@ impl Backend for FirecrackerBackend {
             .await
             .get(id)
             .ok_or_else(|| BackendError::Transport(format!("no VM for {id}")))?;
+        // A jailed VM cannot see /dev/shm, so its forks stay on disk.
         let target = match self.fork_root() {
-            Some(root) if name.starts_with(FORK_PREFIX) && self.fork_has_room(memory_mb) => root.join(name),
+            Some(root) if self.jail.is_none() && name.starts_with(FORK_PREFIX) && self.fork_has_room(memory_mb) => {
+                root.join(name)
+            }
             _ => self.config.work_dir.join(SAVED_DIR).join(name),
         };
         if target.exists() {
@@ -568,18 +744,36 @@ impl Backend for FirecrackerBackend {
         let started = Instant::now();
         self.set_state(id, "Paused").await?;
         let saved = async {
+            // A jailed VM writes inside its own folder; the files then move out.
+            let stem = format!("save-{name}");
+            let (state, mem) = match &self.jail {
+                Some(_) => (
+                    PathBuf::from(format!("{stem}.state")),
+                    PathBuf::from(format!("{stem}.mem")),
+                ),
+                None => (target.join("snapshot.state"), target.join("snapshot.mem")),
+            };
             api_call(
                 &self.dir(id).join("api.sock"),
                 "PUT",
                 "/snapshot/create",
                 &json!({
                     "snapshot_type": "Full",
-                    "snapshot_path": target.join("snapshot.state"),
-                    "mem_file_path": target.join("snapshot.mem"),
+                    "snapshot_path": state,
+                    "mem_file_path": mem,
                 }),
             )
             .await
             .map_err(|e| BackendError::Transport(format!("snapshot failed: {e}")))?;
+            if let Some(j) = &self.jail {
+                let r = self.export_snapshot(j, &self.dir(id), &stem, &target).await;
+                if r.is_err() {
+                    for f in [&state, &mem] {
+                        let _ = tokio::fs::remove_file(self.dir(id).join(f)).await;
+                    }
+                }
+                r?;
+            }
             // The disk as it is at this paused moment goes with the memory.
             copy_disk(&self.dir(id).join("rootfs.ext4"), &target.join("rootfs.ext4")).await
         }
@@ -618,7 +812,7 @@ impl Backend for FirecrackerBackend {
         };
         let dir = self.dir(id);
         let result = async {
-            let mut child = self.restore(&dir, &template).await?;
+            let mut child = self.restore(id, &template).await?;
             let ready = self.wait_ready(&mut child, &dir).await;
             self.vms.lock().await.insert(id.to_string(), child);
             self.sizes
@@ -673,6 +867,10 @@ impl Backend for FirecrackerBackend {
         if let Some(mut child) = self.vms.lock().await.remove(id) {
             let _ = child.kill().await;
         }
+        if let Some(j) = &self.jail {
+            j.remove(id).await;
+            return Ok(());
+        }
         let dir = self.dir(id);
         match tokio::fs::remove_dir_all(&dir).await {
             Ok(()) => Ok(()),
@@ -697,6 +895,7 @@ mod tests {
             work_dir: std::env::temp_dir(),
             boot_timeout: Duration::from_secs(5),
             snapshots: true,
+            jailer: None,
         })
     }
 

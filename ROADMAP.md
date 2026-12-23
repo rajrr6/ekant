@@ -22,10 +22,12 @@ Ekant grows in eight phases. Each one ends with tests in CI.
    can use Ekant as a tool.
 8. **Release** (done, publishing is the owner's step): dashboard,
    documentation, a security review and release steps for v0.1.0.
+9. **Jailer** (done): every Firecracker VM can run under Firecracker's
+   `jailer`, with its own root folder, user and cgroup
+   ([JAILER.md](docs/JAILER.md)).
 
 ## Next
 
-- Built-in support for Firecracker's `jailer`.
 - Faster forks with diff snapshots, so the original pauses only for the
   memory it changed.
 - HTTP/2 and WebSockets through the network proxy, and rules for raw TCP.

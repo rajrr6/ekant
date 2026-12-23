@@ -77,6 +77,23 @@ own clouds, so a fair comparison needs the same machine.
 - 10 sandboxes started at once in 454 ms (22 per second)
 - Host memory per idle sandbox: about 4 MiB
 
+### Firecracker under the jailer
+
+From a later CI run (pull request #10, December 23, 2026), with and without
+`--jailer` on the same runner, one after the other:
+
+| Measure (p50) | Direct | Under the jailer |
+|---|---|---|
+| Start a sandbox (until its agent answers) | 42.8 ms | 54.3 ms |
+| Start, run `true`, remove (end to end) | 85.5 ms | 96.1 ms |
+| Command round trip (`true`) | 1.31 ms | 1.31 ms |
+| Fork a running sandbox into 10 (all answering) | 434 ms | 1,333 ms |
+| Sandboxes started at once, per second | 57 | 52 |
+
+The jailer adds about 11 ms to a start. Forks are slower because a jailed
+VM cannot see `/dev/shm`, so its fork snapshots go to disk
+([JAILER.md](JAILER.md)).
+
 ## Run it yourself
 
 ```sh

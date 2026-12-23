@@ -70,8 +70,8 @@ same runner (`bench/compare.sh`).
 
 ## Limits of this release
 
-- The Firecracker backend starts Firecracker directly. Production hosts
-  should run it under Firecracker's `jailer`, which a later phase adds.
+- The Firecracker backend starts Firecracker directly unless `--jailer` is
+  given. Production hosts should use the jailer ([JAILER.md](JAILER.md)).
 - Every Firecracker sandbox starts from the configured root filesystem or a
   template saved from one ([FORK.md](FORK.md)).
 - Sandbox state lives in memory. A restart removes old sandboxes at startup.
