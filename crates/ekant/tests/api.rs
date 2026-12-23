@@ -10,7 +10,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use ekant::api::{AppState, router};
-use ekant::backend::{Backend, BackendError, SandboxSpec};
+use ekant::backend::{Backend, BackendError, SandboxSpec, TemplateInfo};
 use ekant::manager::{Limits, Manager};
 use ekant_proto::{Request as AgentRequest, Response as AgentResponse};
 use http_body_util::BodyExt;
@@ -24,6 +24,8 @@ struct InProcess {
     live: Mutex<HashSet<String>>,
     destroyed: Mutex<Vec<String>>,
     created: Mutex<Vec<String>>,
+    paused: Mutex<HashSet<String>>,
+    templates: Mutex<Vec<TemplateInfo>>,
 }
 
 #[async_trait]
@@ -51,10 +53,67 @@ impl Backend for InProcess {
         if matches!(req, AgentRequest::KillAll) {
             return Ok(AgentResponse::Killed { processes: 0 });
         }
+        if matches!(req, AgentRequest::Reseed { .. }) {
+            return Ok(AgentResponse::Reseeded { forced: false });
+        }
+        if self.paused.lock().unwrap().contains(id) {
+            return Err(BackendError::Timeout);
+        }
         let req = req.clone();
         Ok(tokio::task::spawn_blocking(move || ekant_agent::handle(req))
             .await
             .unwrap())
+    }
+
+    async fn pause(&self, id: &str) -> Result<(), BackendError> {
+        self.paused.lock().unwrap().insert(id.to_string());
+        Ok(())
+    }
+
+    async fn resume(&self, id: &str) -> Result<(), BackendError> {
+        self.paused.lock().unwrap().remove(id);
+        Ok(())
+    }
+
+    async fn save(&self, _id: &str, name: &str) -> Result<TemplateInfo, BackendError> {
+        let info = TemplateInfo {
+            name: name.to_string(),
+            cpus: 2,
+            memory_mb: 256,
+            created_at: 1,
+            keeps_processes: true,
+        };
+        self.templates.lock().unwrap().push(info.clone());
+        Ok(info)
+    }
+
+    async fn create_from(&self, id: &str, name: &str) -> Result<TemplateInfo, BackendError> {
+        let info = self
+            .templates
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.name == name)
+            .cloned()
+            .ok_or_else(|| BackendError::Unsupported(format!("no template named {name}")))?;
+        self.live.lock().unwrap().insert(id.to_string());
+        self.created.lock().unwrap().push(id.to_string());
+        Ok(info)
+    }
+
+    async fn templates(&self) -> Vec<TemplateInfo> {
+        self.templates
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| !t.name.starts_with('_'))
+            .cloned()
+            .collect()
+    }
+
+    async fn delete_template(&self, name: &str) -> Result<(), BackendError> {
+        self.templates.lock().unwrap().retain(|t| t.name != name);
+        Ok(())
     }
 
     async fn destroy(&self, id: &str) -> Result<(), BackendError> {
@@ -440,5 +499,122 @@ async fn kill_all_route() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["killed"], 0);
     let (status, _) = send(&app, "POST", "/v1/sandboxes/sb_missing/kill", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn pause_and_resume() {
+    let (app, _, _) = setup(Limits::default());
+    let id = new_sandbox(&app).await;
+    let (status, body) = send(&app, "POST", &format!("/v1/sandboxes/{id}/pause"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["paused"], true);
+    let (status, body) = send(
+        &app,
+        "POST",
+        &format!("/v1/sandboxes/{id}/exec"),
+        Some(json!({"cmd": "true"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("paused"));
+    let (status, body) = send(&app, "POST", &format!("/v1/sandboxes/{id}/resume"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["paused"], false);
+    let (status, _) = send(
+        &app,
+        "POST",
+        &format!("/v1/sandboxes/{id}/exec"),
+        Some(json!({"cmd": "true"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Resuming a running sandbox is fine.
+    let (status, _) = send(&app, "POST", &format!("/v1/sandboxes/{id}/resume"), None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn fork_and_templates() {
+    let (app, _, backend) = setup(Limits {
+        max_sandboxes: 6,
+        ..Limits::default()
+    });
+    let id = new_sandbox(&app).await;
+    let (status, body) = send(
+        &app,
+        "POST",
+        &format!("/v1/sandboxes/{id}/fork"),
+        Some(json!({"count": 3})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let forks = body["sandboxes"].as_array().unwrap();
+    assert_eq!(forks.len(), 3);
+    for f in forks {
+        assert_eq!(f["forked_from"], id.as_str());
+        assert_eq!(f["memory_mb"], 256);
+        assert_ne!(f["id"], id.as_str());
+    }
+    // The fork's snapshot is gone, and never listed.
+    let (_, body) = send(&app, "GET", "/v1/templates", None).await;
+    assert_eq!(body["templates"], json!([]));
+    assert!(backend.templates.lock().unwrap().is_empty());
+
+    // Over the limit: 4 live, room for 2.
+    let (status, _) = send(
+        &app,
+        "POST",
+        &format!("/v1/sandboxes/{id}/fork"),
+        Some(json!({"count": 3})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let (status, _) = send(
+        &app,
+        "POST",
+        &format!("/v1/sandboxes/{id}/fork"),
+        Some(json!({"count": 0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Templates.
+    let (status, body) = send(
+        &app,
+        "POST",
+        &format!("/v1/sandboxes/{id}/template"),
+        Some(json!({"name": "with-deps"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, _) = send(
+        &app,
+        "POST",
+        &format!("/v1/sandboxes/{id}/template"),
+        Some(json!({"name": "Bad Name"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, body) = send(&app, "GET", "/v1/templates", None).await;
+    assert_eq!(body["templates"][0]["name"], "with-deps");
+    let (status, body) = send(&app, "POST", "/v1/sandboxes", Some(json!({"template": "with-deps"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["template"], "with-deps");
+    assert_eq!(body["cpus"], 2);
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/v1/sandboxes",
+        Some(json!({"template": "with-deps", "cpus": 1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = send(&app, "POST", "/v1/sandboxes", Some(json!({"template": "missing"}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("template"));
+    let (status, _) = send(&app, "DELETE", "/v1/templates/with-deps", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = send(&app, "DELETE", "/v1/templates/with-deps", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }

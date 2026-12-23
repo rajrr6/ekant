@@ -22,6 +22,38 @@ pub struct SandboxSpec {
     pub memory_mb: u32,
 }
 
+/// A saved sandbox that new sandboxes can start from.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TemplateInfo {
+    pub name: String,
+    pub cpus: u32,
+    pub memory_mb: u32,
+    /// Unix seconds.
+    pub created_at: u64,
+    /// Whether sandboxes started from it keep the running processes and
+    /// memory (Firecracker), or only the files (Docker).
+    pub keeps_processes: bool,
+}
+
+/// Names a caller may give a template.
+pub fn check_template_name(name: &str) -> Result<(), BackendError> {
+    let ok = (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        && !name.starts_with(['-', '_']);
+    if ok {
+        Ok(())
+    } else {
+        Err(BackendError::Unsupported(format!(
+            "template names are 1 to 64 lowercase letters, digits, - and _, not starting with - or _: {name:?}"
+        )))
+    }
+}
+
+/// Prefix of the short-lived templates a fork uses; never listed.
+pub const FORK_PREFIX: &str = "_fork-";
+
 #[derive(Debug, thiserror::Error)]
 pub enum BackendError {
     #[error("{0}")]
@@ -55,6 +87,49 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Stops the sandbox and frees everything it used. Must be safe to call
     /// for a sandbox that is already gone.
+    /// Stops the sandbox's CPUs; memory and processes stay as they are.
+    async fn pause(&self, _id: &str) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(format!(
+            "the {} backend cannot pause sandboxes",
+            self.kind()
+        )))
+    }
+
+    async fn resume(&self, _id: &str) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(format!(
+            "the {} backend cannot resume sandboxes",
+            self.kind()
+        )))
+    }
+
+    /// Saves a running sandbox as template `name`. The sandbox keeps running.
+    async fn save(&self, _id: &str, _name: &str) -> Result<TemplateInfo, BackendError> {
+        Err(BackendError::Unsupported(format!(
+            "the {} backend cannot save templates",
+            self.kind()
+        )))
+    }
+
+    /// Starts sandbox `id` from template `name`.
+    async fn create_from(&self, _id: &str, _name: &str) -> Result<TemplateInfo, BackendError> {
+        Err(BackendError::Unsupported(format!(
+            "the {} backend has no templates",
+            self.kind()
+        )))
+    }
+
+    /// Saved templates, without the short-lived ones forks use.
+    async fn templates(&self) -> Vec<TemplateInfo> {
+        Vec::new()
+    }
+
+    async fn delete_template(&self, _name: &str) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(format!(
+            "the {} backend has no templates",
+            self.kind()
+        )))
+    }
+
     /// Host path of the Unix socket where this sandbox's outbound
     /// connections arrive. `None` means this backend cannot give sandboxes
     /// network access.

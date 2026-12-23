@@ -51,7 +51,27 @@ pub fn handle(req: Request) -> Response {
             Err(message) => Response::Error { message },
         },
         Request::KillAll => Response::Killed { processes: kill_all() },
+        Request::Reseed { seed } => match reseed(&seed) {
+            Ok(forced) => Response::Reseeded { forced },
+            Err(message) => Response::Error { message },
+        },
     }
+}
+
+/// Writes `seed` into the kernel's entropy pool and, where allowed, makes
+/// the kernel reseed its generator from the pool at once.
+pub fn reseed(seed: &[u8]) -> Result<bool, String> {
+    use std::os::fd::AsRawFd;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/urandom")
+        .map_err(|e| format!("/dev/urandom: {e}"))?;
+    f.write_all(seed).map_err(|e| format!("/dev/urandom: {e}"))?;
+    // RNDRESEEDCRNG, _IO('R', 0x07): needs CAP_SYS_ADMIN.
+    const RNDRESEEDCRNG: libc::c_ulong = 0x5207;
+    // SAFETY: an argument-less ioctl(2) on an open descriptor.
+    let forced = unsafe { libc::ioctl(f.as_raw_fd(), RNDRESEEDCRNG as _) } == 0;
+    Ok(forced)
 }
 
 /// Sends SIGKILL to every process except PID 1 and this one. Needs no new

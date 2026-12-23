@@ -72,11 +72,6 @@ same runner (`bench/compare.sh`).
 
 - The Firecracker backend starts Firecracker directly. Production hosts
   should run it under Firecracker's `jailer`, which a later phase adds.
-- Every Firecracker sandbox uses the configured root filesystem. Templates
-  per sandbox come in phase 5.
-- Sandboxes restored from one snapshot start with the same memory, which
-  includes the kernel's random number state. The guest kernel reseeds from
-  the host's virtio entropy over time; workloads that generate keys at the
-  very start of a sandbox should seed explicitly. Phase 5 adds a reseed
-  step after restore.
+- Every Firecracker sandbox starts from the configured root filesystem or a
+  template saved from one ([FORK.md](FORK.md)).
 - Sandbox state lives in memory. A restart removes old sandboxes at startup.

@@ -9,6 +9,10 @@
 //! Every path inside the VM config is relative and Firecracker runs inside
 //! the sandbox's own directory, so one snapshot serves every sandbox.
 //!
+//! The same snapshots make saved templates and forks: a running sandbox is
+//! paused for a moment, its memory, VM state and disk are saved, and new
+//! sandboxes restore from that, with every process still running.
+//!
 //! Needs Linux with KVM. For production, run Firecracker under its
 //! `jailer`; this backend starts it directly to keep setup small.
 
@@ -26,12 +30,14 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, OnceCell};
 
-use super::{Backend, BackendError, SandboxSpec, check_id, exchange};
+use super::{Backend, BackendError, FORK_PREFIX, SandboxSpec, TemplateInfo, check_id, check_template_name, exchange};
 
 /// Guest context id. Each VM has its own vsock device, so all can use 3.
 const GUEST_CID: u32 = 3;
 /// Directory under the work dir that holds the snapshot template.
 const TEMPLATE_DIR: &str = "_template";
+/// Directory under the work dir that holds saved templates, one folder each.
+const SAVED_DIR: &str = "templates";
 
 #[derive(Debug, Clone)]
 pub struct FirecrackerConfig {
@@ -59,6 +65,8 @@ struct Template {
 pub struct FirecrackerBackend {
     config: FirecrackerConfig,
     vms: Mutex<HashMap<String, Child>>,
+    /// CPUs and memory of each live VM, which a saved template keeps.
+    sizes: Mutex<HashMap<String, (u32, u32)>>,
     template: OnceCell<Option<Template>>,
 }
 
@@ -67,12 +75,36 @@ impl FirecrackerBackend {
         Self {
             config,
             vms: Mutex::new(HashMap::new()),
+            sizes: Mutex::new(HashMap::new()),
             template: OnceCell::new(),
         }
     }
 
     fn dir(&self, id: &str) -> PathBuf {
         self.config.work_dir.join(id)
+    }
+
+    fn saved_dir(&self, name: &str) -> PathBuf {
+        self.config.work_dir.join(SAVED_DIR).join(name)
+    }
+
+    async fn read_meta(&self, name: &str) -> Result<TemplateInfo, BackendError> {
+        let path = self.saved_dir(name).join("meta.json");
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|_| BackendError::Unsupported(format!("no template named {name}")))?;
+        serde_json::from_slice(&bytes).map_err(|e| BackendError::Transport(format!("{}: {e}", path.display())))
+    }
+
+    async fn set_state(&self, id: &str, state: &str) -> Result<(), BackendError> {
+        api_call(
+            &self.dir(id).join("api.sock"),
+            "PATCH",
+            "/vm",
+            &json!({ "state": state }),
+        )
+        .await
+        .map_err(BackendError::Transport)
     }
 
     /// The JSON Firecracker cold-boots from. Paths to per-sandbox files are
@@ -229,8 +261,19 @@ impl FirecrackerBackend {
         };
         let ready = self.wait_ready(&mut child, &dir).await;
         self.vms.lock().await.insert(id.to_string(), child);
+        self.sizes
+            .lock()
+            .await
+            .insert(id.to_string(), (spec.cpus, spec.memory_mb));
         ready
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Copies a disk image cheaply: a reflink where the filesystem supports it,
@@ -371,6 +414,14 @@ impl Backend for FirecrackerBackend {
                 let _ = tokio::fs::remove_dir_all(&path).await;
             }
         }
+        // Forks that did not finish.
+        if let Ok(mut entries) = tokio::fs::read_dir(self.config.work_dir.join(SAVED_DIR)).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                if entry.file_name().to_string_lossy().starts_with(FORK_PREFIX) {
+                    let _ = tokio::fs::remove_dir_all(entry.path()).await;
+                }
+            }
+        }
     }
 
     async fn warm_up(&self, default: &SandboxSpec) {
@@ -421,8 +472,141 @@ impl Backend for FirecrackerBackend {
         )
     }
 
+    async fn pause(&self, id: &str) -> Result<(), BackendError> {
+        check_id(id)?;
+        self.set_state(id, "Paused").await
+    }
+
+    async fn resume(&self, id: &str) -> Result<(), BackendError> {
+        check_id(id)?;
+        self.set_state(id, "Resumed").await
+    }
+
+    async fn save(&self, id: &str, name: &str) -> Result<TemplateInfo, BackendError> {
+        check_id(id)?;
+        if !name.starts_with(FORK_PREFIX) {
+            check_template_name(name)?;
+        }
+        let (cpus, memory_mb) = *self
+            .sizes
+            .lock()
+            .await
+            .get(id)
+            .ok_or_else(|| BackendError::Transport(format!("no VM for {id}")))?;
+        let target = self.saved_dir(name);
+        if target.exists() {
+            return Err(BackendError::Unsupported(format!(
+                "a template named {name} already exists"
+            )));
+        }
+        tokio::fs::create_dir_all(&target)
+            .await
+            .map_err(|e| BackendError::Transport(format!("{}: {e}", target.display())))?;
+        let started = Instant::now();
+        self.set_state(id, "Paused").await?;
+        let saved = async {
+            api_call(
+                &self.dir(id).join("api.sock"),
+                "PUT",
+                "/snapshot/create",
+                &json!({
+                    "snapshot_type": "Full",
+                    "snapshot_path": target.join("snapshot.state"),
+                    "mem_file_path": target.join("snapshot.mem"),
+                }),
+            )
+            .await
+            .map_err(|e| BackendError::Transport(format!("snapshot failed: {e}")))?;
+            // The disk as it is at this paused moment goes with the memory.
+            copy_disk(&self.dir(id).join("rootfs.ext4"), &target.join("rootfs.ext4")).await
+        }
+        .await;
+        let paused_for = started.elapsed();
+        let resumed = self.set_state(id, "Resumed").await;
+        let info = TemplateInfo {
+            name: name.to_string(),
+            cpus,
+            memory_mb,
+            created_at: unix_now(),
+            keeps_processes: true,
+        };
+        let written = match saved {
+            Ok(()) => tokio::fs::write(target.join("meta.json"), serde_json::to_vec(&info).expect("json"))
+                .await
+                .map_err(|e| BackendError::Transport(e.to_string())),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = written {
+            let _ = tokio::fs::remove_dir_all(&target).await;
+            return Err(e);
+        }
+        resumed?;
+        tracing::info!(id, template = name, ?paused_for, "sandbox saved");
+        Ok(info)
+    }
+
+    async fn create_from(&self, id: &str, name: &str) -> Result<TemplateInfo, BackendError> {
+        check_id(id)?;
+        let info = self.read_meta(name).await?;
+        let template = Template {
+            dir: self.saved_dir(name),
+            cpus: info.cpus,
+            memory_mb: info.memory_mb,
+        };
+        let dir = self.dir(id);
+        let result = async {
+            let mut child = self.restore(&dir, &template).await?;
+            let ready = self.wait_ready(&mut child, &dir).await;
+            self.vms.lock().await.insert(id.to_string(), child);
+            self.sizes
+                .lock()
+                .await
+                .insert(id.to_string(), (info.cpus, info.memory_mb));
+            ready
+        }
+        .await;
+        if let Err(e) = result {
+            let _ = self.destroy(id).await;
+            return Err(e);
+        }
+        Ok(info)
+    }
+
+    async fn templates(&self) -> Vec<TemplateInfo> {
+        let mut out = Vec::new();
+        if let Ok(mut entries) = tokio::fs::read_dir(self.config.work_dir.join(SAVED_DIR)).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(FORK_PREFIX) {
+                    continue;
+                }
+                if let Ok(info) = self.read_meta(&name).await {
+                    out.push(info);
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    async fn delete_template(&self, name: &str) -> Result<(), BackendError> {
+        if !name.starts_with(FORK_PREFIX) {
+            check_template_name(name)?;
+        }
+        let dir = self.saved_dir(name);
+        if !dir.join("meta.json").exists() && !name.starts_with(FORK_PREFIX) {
+            return Err(BackendError::Unsupported(format!("no template named {name}")));
+        }
+        // Running sandboxes restored from it keep their memory mapping, so the
+        // files can go at once.
+        tokio::fs::remove_dir_all(&dir)
+            .await
+            .map_err(|e| BackendError::Transport(format!("{}: {e}", dir.display())))
+    }
+
     async fn destroy(&self, id: &str) -> Result<(), BackendError> {
         check_id(id)?;
+        self.sizes.lock().await.remove(id);
         if let Some(mut child) = self.vms.lock().await.remove(id) {
             let _ = child.kill().await;
         }

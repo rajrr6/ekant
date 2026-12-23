@@ -6,10 +6,11 @@ Linux with KVM, or a Docker container for development. Your agent creates a
 sandbox, runs commands, moves files in and out, and throws it away, all
 through one small HTTP API on your own hardware.
 
-> Status: early. Phases 1 to 4 of the [roadmap](ROADMAP.md) are done: the
+> Status: early. Phases 1 to 5 of the [roadmap](ROADMAP.md) are done: the
 > core sandbox, both backends, the API, snapshot starts, a warm pool, a
-> benchmark, network rules and a [red-team demo](docs/REDTEAM.md), with
-> end-to-end tests in CI that boot real microVMs. Forks and SDKs come next.
+> benchmark, network rules, a [red-team demo](docs/REDTEAM.md), and pause,
+> fork and templates, with end-to-end tests in CI that boot real microVMs.
+> Many machines and SDKs come next.
 
 ## Why
 
@@ -31,6 +32,10 @@ you run yourself:
   instead of booted, a warm pool can hand one out at once, and a command
   round trip takes well under a millisecond on Docker. See
   [Performance](#performance).
+- **Fork and save**: fork a running sandbox into up to 20 copies, with its
+  memory and running processes, to try several approaches from one point.
+  Save one as a template to start new sandboxes from. See
+  [docs/FORK.md](docs/FORK.md).
 - **Small**: the server is one binary, and the agent inside each sandbox is
   a 1 MB static binary.
 
@@ -136,11 +141,17 @@ All routes under `/v1` need `Authorization: Bearer <key>`.
 
 | Method | Path | What it does |
 |---|---|---|
-| `POST` | `/v1/sandboxes` | Create. Body (all optional): `image`, `cpus`, `memory_mb`, `ttl_secs`, `network`. |
+| `POST` | `/v1/sandboxes` | Create. Body (all optional): `image`, `cpus`, `memory_mb`, `ttl_secs`, `network`, `template`. |
 | `GET` | `/v1/sandboxes` | List live sandboxes. |
 | `GET` | `/v1/sandboxes/{id}` | One sandbox. |
 | `DELETE` | `/v1/sandboxes/{id}` | Remove now. |
 | `POST` | `/v1/sandboxes/{id}/exec` | Run a command. Body: `cmd`, `env`, `cwd`, `stdin`, `timeout_secs`. |
+| `POST` | `/v1/sandboxes/{id}/pause` | Stop its CPUs; memory and processes stay. |
+| `POST` | `/v1/sandboxes/{id}/resume` | Start them again. |
+| `POST` | `/v1/sandboxes/{id}/fork` | Copy a running sandbox. Body: `count` (up to 20), `ttl_secs`. |
+| `POST` | `/v1/sandboxes/{id}/template` | Save it as a template. Body: `name`. |
+| `GET` | `/v1/templates` | List templates. Create from one with `{"template": "name"}`. |
+| `DELETE` | `/v1/templates/{name}` | Delete a template. |
 | `POST` | `/v1/sandboxes/{id}/kill` | Stop every process in the sandbox, for example after a fork bomb. |
 | `PUT` | `/v1/sandboxes/{id}/files?path=/abs/path&mode=755` | Write the request body to a file (up to 64 MiB). |
 | `GET` | `/v1/sandboxes/{id}/files?path=/abs/path` | Read a file. |

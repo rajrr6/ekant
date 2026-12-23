@@ -14,7 +14,7 @@ Ekant grows in eight phases. Each one ends with tests in CI.
    so the code never sees them, and every call logged.
 4. **Red-team demo** (done): an agent inside a sandbox tries to leak a secret and
    reach blocked sites, and every attempt is stopped and logged.
-5. **Pause, resume and fork**: save a running VM, copy it, and start new
+5. **Pause, resume and fork** (done): save a running VM, copy it, and start new
    sandboxes from saved templates.
 6. **Many machines**: spread sandboxes over several hosts without
    Kubernetes.

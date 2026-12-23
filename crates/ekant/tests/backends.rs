@@ -157,6 +157,94 @@ async fn scenario(backend: Arc<dyn Backend>) {
     pooled.destroy_all().await;
 }
 
+/// Pause, resume, fork and templates.
+async fn fork_scenario(backend: Arc<dyn Backend>) {
+    let manager = Manager::new(backend.clone(), Limits::default());
+    let keeps_processes = backend.kind() == "firecracker";
+    let id = manager.create(CreateOptions::default()).await.expect("create").id;
+    manager
+        .exec(&id, sh("echo hello > /tmp/state.txt; sh -c 'while true; do sleep 1; done' > /dev/null 2>&1 & echo $! > /tmp/bg.pid"), None)
+        .await
+        .unwrap();
+
+    let started = Instant::now();
+    let forks = manager.fork(&id, 4, None).await.expect("fork");
+    eprintln!("{} forked into 4 in {:?}", backend.kind(), started.elapsed());
+    assert!(forks.errors.is_empty(), "{:?}", forks.errors);
+    assert_eq!(forks.sandboxes.len(), 4);
+    let mut randoms = std::collections::HashSet::new();
+    for f in &forks.sandboxes {
+        assert_eq!(f.forked_from.as_deref(), Some(id.as_str()));
+        let r = manager.exec(&f.id, sh("cat /tmp/state.txt"), None).await.unwrap();
+        assert_eq!(r.stdout, b"hello\n");
+        if keeps_processes {
+            let r = manager
+                .exec(&f.id, sh("kill -0 $(cat /tmp/bg.pid) && echo running"), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&r.stdout).trim(),
+                "running",
+                "background process kept"
+            );
+        }
+        let r = manager
+            .exec(&f.id, sh("head -c 16 /dev/urandom | od -An -tx1"), None)
+            .await
+            .unwrap();
+        randoms.insert(r.stdout);
+    }
+    assert_eq!(randoms.len(), 4, "every fork has its own randomness");
+    // Forks are independent of each other and of the original.
+    let (a, b) = (&forks.sandboxes[0].id, &forks.sandboxes[1].id);
+    manager.exec(a, sh("echo mine > /tmp/only-here"), None).await.unwrap();
+    for other in [b, &id] {
+        let r = manager
+            .exec(other, sh("test -e /tmp/only-here && echo seen || echo absent"), None)
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "absent");
+    }
+    for f in &forks.sandboxes {
+        manager.destroy(&f.id).await.unwrap();
+    }
+
+    // Pause and resume.
+    manager.pause(&id).await.expect("pause");
+    assert!(matches!(
+        manager.exec(&id, sh("true"), None).await,
+        Err(ManagerError::Paused(_))
+    ));
+    manager.resume(&id).await.expect("resume");
+    let r = manager.exec(&id, sh("cat /tmp/state.txt"), None).await.unwrap();
+    assert_eq!(r.stdout, b"hello\n");
+
+    // A saved template outlives the sandbox it came from.
+    let name = format!("e2e-{}", std::process::id());
+    let t = manager.save_template(&id, &name).await.expect("save template");
+    assert_eq!(t.keeps_processes, keeps_processes);
+    manager.destroy(&id).await.unwrap();
+    assert!(manager.templates().await.iter().any(|t| t.name == name));
+    let started = Instant::now();
+    let from = manager
+        .create(CreateOptions {
+            template: Some(name.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("create from template");
+    eprintln!(
+        "{} sandbox from a saved template ready in {:?}",
+        backend.kind(),
+        started.elapsed()
+    );
+    let r = manager.exec(&from.id, sh("cat /tmp/state.txt"), None).await.unwrap();
+    assert_eq!(r.stdout, b"hello\n");
+    manager.destroy(&from.id).await.unwrap();
+    manager.delete_template(&name).await.expect("delete template");
+    assert!(!manager.templates().await.iter().any(|t| t.name == name));
+}
+
 /// Network access through the proxy, from inside a real sandbox. `image`
 /// must have curl.
 async fn network_scenario(backend: Arc<dyn Backend>, image: Option<String>) {
@@ -264,6 +352,7 @@ async fn docker_backend() {
     if let Some(backend) = docker_backend_with(Some(dir.path().to_path_buf())) {
         let backend: Arc<dyn Backend> = Arc::new(backend);
         scenario(backend.clone()).await;
+        fork_scenario(backend.clone()).await;
         let image = env("EKANT_TEST_NET_IMAGE").unwrap_or_else(|| "curlimages/curl:8.11.1".into());
         network_scenario(backend, Some(image)).await;
     }
@@ -314,6 +403,7 @@ async fn firecracker_backend() {
     });
     let backend: Arc<dyn Backend> = Arc::new(backend);
     scenario(backend.clone()).await;
+    fork_scenario(backend.clone()).await;
     // The CI root filesystem is built from an image with curl.
     if env("EKANT_TEST_NETWORK").is_some() {
         network_scenario(backend, None).await;
