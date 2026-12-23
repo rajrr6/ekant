@@ -56,6 +56,12 @@ pub enum Request {
     },
     /// Stops every process in the sandbox except the agent itself.
     KillAll,
+    /// Mixes fresh randomness from the host into the kernel's random number
+    /// generator, so sandboxes restored from one snapshot do not share it.
+    Reseed {
+        #[serde(with = "b64")]
+        seed: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -88,6 +94,11 @@ pub enum Response {
     },
     Killed {
         processes: u32,
+    },
+    Reseeded {
+        /// Whether the kernel was also told to reseed at once, which needs
+        /// root inside the sandbox.
+        forced: bool,
     },
     Error {
         message: String,

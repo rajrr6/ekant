@@ -35,6 +35,12 @@ pub fn router(state: AppState) -> Router {
         .route("/sandboxes/{id}", get(get_one).delete(destroy))
         .route("/sandboxes/{id}/exec", post(exec))
         .route("/sandboxes/{id}/kill", post(kill_all))
+        .route("/sandboxes/{id}/pause", post(pause))
+        .route("/sandboxes/{id}/resume", post(resume))
+        .route("/sandboxes/{id}/fork", post(fork))
+        .route("/sandboxes/{id}/template", post(save_template))
+        .route("/templates", get(list_templates))
+        .route("/templates/{name}", axum::routing::delete(delete_template))
         .route("/sandboxes/{id}/files", get(read_file).put(write_file))
         .route("/sandboxes/{id}/network", get(get_network).put(set_network))
         .route("/sandboxes/{id}/network/log", get(network_log))
@@ -57,8 +63,8 @@ impl IntoResponse for ApiError {
 impl From<ManagerError> for ApiError {
     fn from(e: ManagerError) -> Self {
         let status = match &e {
-            ManagerError::NotFound(_) => StatusCode::NOT_FOUND,
-            ManagerError::Starting(_) => StatusCode::CONFLICT,
+            ManagerError::NotFound(_) | ManagerError::NoTemplate(_) => StatusCode::NOT_FOUND,
+            ManagerError::Starting(_) | ManagerError::Paused(_) => StatusCode::CONFLICT,
             ManagerError::Invalid(_) => StatusCode::BAD_REQUEST,
             ManagerError::Full(_) => StatusCode::TOO_MANY_REQUESTS,
             ManagerError::Agent(_) => StatusCode::UNPROCESSABLE_ENTITY,
@@ -98,6 +104,7 @@ struct CreateBody {
     memory_mb: Option<u32>,
     ttl_secs: Option<u64>,
     network: Option<Policy>,
+    template: Option<String>,
 }
 
 async fn create(State(state): State<AppState>, body: Bytes) -> Result<impl IntoResponse, ApiError> {
@@ -114,6 +121,7 @@ async fn create(State(state): State<AppState>, body: Bytes) -> Result<impl IntoR
             memory_mb: body.memory_mb,
             ttl: body.ttl_secs.map(Duration::from_secs),
             network: body.network,
+            template: body.template,
         })
         .await?;
     Ok((StatusCode::CREATED, Json(info)))
@@ -129,6 +137,65 @@ async fn get_one(State(state): State<AppState>, Path(id): Path<String>) -> Resul
 
 async fn destroy(State(state): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     state.manager.destroy(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn pause(State(state): State<AppState>, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(state.manager.pause(&id).await?))
+}
+
+async fn resume(State(state): State<AppState>, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(state.manager.resume(&id).await?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForkBody {
+    count: Option<usize>,
+    ttl_secs: Option<u64>,
+}
+
+async fn fork(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let body: ForkBody = if body.is_empty() {
+        ForkBody::default()
+    } else {
+        json_body(&body)?
+    };
+    let result = state
+        .manager
+        .fork(&id, body.count.unwrap_or(1), body.ttl_secs.map(Duration::from_secs))
+        .await?;
+    Ok((StatusCode::CREATED, Json(result)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TemplateBody {
+    name: String,
+}
+
+async fn save_template(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let body: TemplateBody = json_body(&body)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(state.manager.save_template(&id, &body.name).await?),
+    ))
+}
+
+async fn list_templates(State(state): State<AppState>) -> impl IntoResponse {
+    Json(json!({ "templates": state.manager.templates().await }))
+}
+
+async fn delete_template(State(state): State<AppState>, Path(name): Path<String>) -> Result<StatusCode, ApiError> {
+    state.manager.delete_template(&name).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

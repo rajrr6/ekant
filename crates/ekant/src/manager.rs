@@ -10,7 +10,7 @@ use serde::Serialize;
 use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant;
 
-use crate::backend::{Backend, BackendError, SandboxSpec};
+use crate::backend::{Backend, BackendError, FORK_PREFIX, SandboxSpec, TemplateInfo, check_template_name};
 use crate::egress::{self, EgressConfig, LogEntry, Policy, PolicyView, SandboxNet};
 
 /// Extra time a backend call gets beyond the command's own timeout.
@@ -58,6 +58,26 @@ pub struct CreateOptions {
     pub ttl: Option<Duration>,
     /// Network rules. Without them the sandbox has no network access.
     pub network: Option<Policy>,
+    /// Start from a saved template instead of a fresh sandbox. Its size
+    /// comes from the template.
+    pub template: Option<String>,
+}
+
+/// Most forks one call may make.
+pub const MAX_FORKS: usize = 20;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ForkResult {
+    pub sandboxes: Vec<SandboxInfo>,
+    /// Forks that could not start, if any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+}
+
+/// Where a new sandbox comes from.
+enum Source<'a> {
+    Fresh(&'a SandboxSpec),
+    Template(&'a str),
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -74,14 +94,24 @@ pub struct SandboxInfo {
     pub expires_at: u64,
     /// Whether this sandbox can be given network rules.
     pub network: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    /// The sandbox this one was forked from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<String>,
+    pub paused: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ManagerError {
     #[error("no sandbox with id {0}")]
     NotFound(String),
+    #[error("no template named {0}")]
+    NoTemplate(String),
     #[error("sandbox {0} is still starting")]
     Starting(String),
+    #[error("sandbox {0} is paused; resume it first")]
+    Paused(String),
     #[error("{0}")]
     Invalid(String),
     #[error("the limit of {0} sandboxes is reached")]
@@ -98,6 +128,7 @@ struct Entry {
     ready: bool,
     deadline: Instant,
     net: Option<Net>,
+    paused: bool,
 }
 
 /// A sandbox's network state and the task serving its proxy socket.
@@ -147,14 +178,36 @@ impl Manager {
 
     /// Starts a sandbox and, where the backend allows it, its network
     /// proxy and certificate authority. Network rules start empty.
-    async fn start(&self, id: &str, spec: &SandboxSpec) -> Result<Option<Net>, ManagerError> {
-        self.backend.create(id, spec).await?;
+    async fn start(&self, id: &str, source: Source<'_>) -> Result<Option<Net>, ManagerError> {
+        match source {
+            Source::Fresh(spec) => self.backend.create(id, spec).await?,
+            Source::Template(name) => {
+                self.backend.create_from(id, name).await?;
+            }
+        }
+        // A sandbox restored from a snapshot starts with the snapshot's
+        // random number state; give it its own.
+        self.reseed(id).await;
         match self.start_net(id).await {
             Ok(net) => Ok(net),
             Err(e) => {
                 let _ = self.backend.destroy(id).await;
                 Err(e)
             }
+        }
+    }
+
+    async fn reseed(&self, id: &str) {
+        let mut seed = vec![0u8; 64];
+        let read = std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut seed));
+        if let Err(e) = read {
+            tracing::warn!("could not read host randomness: {e}");
+            return;
+        }
+        match self.backend.call(id, &Request::Reseed { seed }, SHORT_CALL).await {
+            Ok(Response::Reseeded { forced }) => tracing::debug!(id, forced, "random number generator reseeded"),
+            Ok(other) => tracing::warn!(id, "reseed: unexpected answer {other:?}"),
+            Err(e) => tracing::warn!(id, "reseed failed: {e}"),
         }
     }
 
@@ -215,7 +268,7 @@ impl Manager {
             loop {
                 while this.pool.lock().await.len() < this.limits.warm_pool {
                     let id = new_id();
-                    match this.start(&id, &spec).await {
+                    match this.start(&id, Source::Fresh(&spec)).await {
                         Ok(net) => this.pool.lock().await.push((id, net)),
                         Err(e) => {
                             tracing::warn!("could not start a warm sandbox: {e}");
@@ -254,14 +307,34 @@ impl Manager {
 
     pub async fn create(&self, opts: CreateOptions) -> Result<SandboxInfo, ManagerError> {
         let l = &self.limits;
-        let cpus = opts.cpus.unwrap_or(l.default_cpus);
+        let template = match &opts.template {
+            Some(name) => {
+                if opts.cpus.is_some() || opts.memory_mb.is_some() || opts.image.is_some() {
+                    return Err(ManagerError::Invalid(
+                        "a sandbox from a template takes its size and image from the template".into(),
+                    ));
+                }
+                check_template_name(name).map_err(|e| ManagerError::Invalid(e.to_string()))?;
+                Some(self.template(name).await?)
+            }
+            None => None,
+        };
+        let cpus = template
+            .as_ref()
+            .map(|t| t.cpus)
+            .or(opts.cpus)
+            .unwrap_or(l.default_cpus);
         if cpus == 0 || cpus > l.max_cpus {
             return Err(ManagerError::Invalid(format!(
                 "cpus must be between 1 and {}",
                 l.max_cpus
             )));
         }
-        let memory_mb = opts.memory_mb.unwrap_or(l.default_memory_mb);
+        let memory_mb = template
+            .as_ref()
+            .map(|t| t.memory_mb)
+            .or(opts.memory_mb)
+            .unwrap_or(l.default_memory_mb);
         if !(128..=l.max_memory_mb).contains(&memory_mb) {
             return Err(ManagerError::Invalid(format!(
                 "memory_mb must be between 128 and {}",
@@ -294,7 +367,7 @@ impl Manager {
             cpus,
             memory_mb,
         };
-        let mut pooled = if spec == self.default_spec() {
+        let mut pooled = if template.is_none() && spec == self.default_spec() {
             self.take_from_pool().await
         } else {
             None
@@ -311,6 +384,9 @@ impl Manager {
             created_at: now,
             expires_at: now + ttl.as_secs(),
             network: self.backend.egress_socket(&id).is_some(),
+            template: opts.template.clone(),
+            forked_from: None,
+            paused: false,
         };
         {
             let mut map = self.sandboxes.lock().await;
@@ -329,13 +405,18 @@ impl Manager {
                     ready: from_pool,
                     deadline: Instant::now() + ttl,
                     net: pooled.take().and_then(|(_, net)| net),
+                    paused: false,
                 },
             );
         }
         if from_pool {
             tracing::info!(id, "sandbox handed out from the warm pool");
         } else {
-            match self.start(&id, &spec).await {
+            let source = match &opts.template {
+                Some(name) => Source::Template(name),
+                None => Source::Fresh(&spec),
+            };
+            match self.start(&id, source).await {
                 Ok(net) => {
                     if let Some(e) = self.sandboxes.lock().await.get_mut(&id) {
                         e.ready = true;
@@ -406,8 +487,175 @@ impl Manager {
         match self.sandboxes.lock().await.get(id) {
             None => Err(ManagerError::NotFound(id.to_string())),
             Some(e) if !e.ready => Err(ManagerError::Starting(id.to_string())),
+            Some(e) if e.paused => Err(ManagerError::Paused(id.to_string())),
             Some(e) => Ok(e.net.is_some()),
         }
+    }
+
+    async fn set_paused(&self, id: &str, paused: bool) {
+        if let Some(e) = self.sandboxes.lock().await.get_mut(id) {
+            e.paused = paused;
+            e.info.paused = paused;
+        }
+    }
+
+    /// Stops the sandbox's CPUs. Its memory, processes and files stay, and
+    /// its time keeps running.
+    pub async fn pause(&self, id: &str) -> Result<SandboxInfo, ManagerError> {
+        self.ensure_ready(id).await?;
+        self.backend.pause(id).await?;
+        self.set_paused(id, true).await;
+        tracing::info!(id, "sandbox paused");
+        self.get(id).await
+    }
+
+    pub async fn resume(&self, id: &str) -> Result<SandboxInfo, ManagerError> {
+        match self.sandboxes.lock().await.get(id) {
+            None => return Err(ManagerError::NotFound(id.to_string())),
+            Some(e) if !e.paused => return Ok(e.info.clone()),
+            Some(_) => {}
+        }
+        self.backend.resume(id).await?;
+        self.set_paused(id, false).await;
+        tracing::info!(id, "sandbox resumed");
+        self.get(id).await
+    }
+
+    async fn template(&self, name: &str) -> Result<TemplateInfo, ManagerError> {
+        self.backend
+            .templates()
+            .await
+            .into_iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| ManagerError::NoTemplate(name.to_string()))
+    }
+
+    /// Saves a running sandbox as a named template that new sandboxes can
+    /// start from. On Firecracker the template keeps memory and running
+    /// processes; on Docker, files only.
+    pub async fn save_template(&self, id: &str, name: &str) -> Result<TemplateInfo, ManagerError> {
+        check_template_name(name).map_err(|e| ManagerError::Invalid(e.to_string()))?;
+        self.ensure_ready(id).await?;
+        Ok(self.backend.save(id, name).await?)
+    }
+
+    pub async fn templates(&self) -> Vec<TemplateInfo> {
+        self.backend.templates().await
+    }
+
+    pub async fn delete_template(&self, name: &str) -> Result<(), ManagerError> {
+        check_template_name(name).map_err(|e| ManagerError::Invalid(e.to_string()))?;
+        self.template(name).await?;
+        Ok(self.backend.delete_template(name).await?)
+    }
+
+    /// Makes `count` copies of a running sandbox, each with its own id,
+    /// network authority and log, and the original's network rules. The
+    /// original pauses only while its state is saved.
+    pub async fn fork(
+        self: &Arc<Self>,
+        id: &str,
+        count: usize,
+        ttl: Option<Duration>,
+    ) -> Result<ForkResult, ManagerError> {
+        if !(1..=MAX_FORKS).contains(&count) {
+            return Err(ManagerError::Invalid(format!(
+                "count must be between 1 and {MAX_FORKS}"
+            )));
+        }
+        let ttl = ttl.unwrap_or(self.limits.default_ttl);
+        if ttl.is_zero() || ttl > self.limits.max_ttl {
+            return Err(ManagerError::Invalid(format!(
+                "ttl_secs must be between 1 and {}",
+                self.limits.max_ttl.as_secs()
+            )));
+        }
+        self.ensure_ready(id).await?;
+        let (parent, policy) = {
+            let map = self.sandboxes.lock().await;
+            let e = map.get(id).ok_or_else(|| ManagerError::NotFound(id.to_string()))?;
+            if map.len() + count > self.limits.max_sandboxes {
+                return Err(ManagerError::Full(self.limits.max_sandboxes));
+            }
+            (e.info.clone(), e.net.as_ref().map(|n| (*n.state.policy()).clone()))
+        };
+        let snapshot = format!("{FORK_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        let started = std::time::Instant::now();
+        let saved = self.backend.save(id, &snapshot).await?;
+        let saved_in = started.elapsed();
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..count {
+            let this = Arc::clone(self);
+            let snapshot = snapshot.clone();
+            let policy = policy.clone();
+            let mut info = parent.clone();
+            let parent_id = id.to_string();
+            tasks.spawn(async move {
+                let new = new_id();
+                let now = unix_now();
+                info.id = new.clone();
+                info.created_at = now;
+                info.expires_at = now + ttl.as_secs();
+                info.forked_from = Some(parent_id);
+                info.cpus = saved.cpus;
+                info.memory_mb = saved.memory_mb;
+                info.paused = false;
+                {
+                    let mut map = this.sandboxes.lock().await;
+                    if map.len() >= this.limits.max_sandboxes {
+                        return Err(ManagerError::Full(this.limits.max_sandboxes).to_string());
+                    }
+                    map.insert(
+                        new.clone(),
+                        Entry {
+                            info: info.clone(),
+                            ready: false,
+                            deadline: Instant::now() + ttl,
+                            net: None,
+                            paused: false,
+                        },
+                    );
+                }
+                match this.start(&new, Source::Template(&snapshot)).await {
+                    Ok(net) => {
+                        if let (Some(net), Some(policy)) = (&net, policy) {
+                            net.state.set_policy(policy).map_err(|e| e.to_string())?;
+                        }
+                        if let Some(e) = this.sandboxes.lock().await.get_mut(&new) {
+                            e.ready = true;
+                            e.net = net;
+                        }
+                        Ok(info)
+                    }
+                    Err(e) => {
+                        this.sandboxes.lock().await.remove(&new);
+                        Err(e.to_string())
+                    }
+                }
+            });
+        }
+        let mut result = ForkResult {
+            sandboxes: Vec::new(),
+            errors: Vec::new(),
+        };
+        while let Some(done) = tasks.join_next().await {
+            match done {
+                Ok(Ok(info)) => result.sandboxes.push(info),
+                Ok(Err(e)) => result.errors.push(e),
+                Err(e) => result.errors.push(e.to_string()),
+            }
+        }
+        if let Err(e) = self.backend.delete_template(&snapshot).await {
+            tracing::warn!(snapshot, "could not remove a fork's snapshot: {e}");
+        }
+        result.sandboxes.sort_by(|a, b| a.id.cmp(&b.id));
+        tracing::info!(id, forks = result.sandboxes.len(), failed = result.errors.len(), ?saved_in,
+            took = ?started.elapsed(), "sandbox forked");
+        if result.sandboxes.is_empty() {
+            return Err(ManagerError::Backend(BackendError::Start(result.errors.join("; "))));
+        }
+        Ok(result)
     }
 
     pub async fn exec(

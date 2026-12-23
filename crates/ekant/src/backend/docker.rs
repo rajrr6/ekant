@@ -16,7 +16,10 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::process::Command;
 
-use super::{Backend, BackendError, SandboxSpec, check_id, exchange, read_response};
+use super::{
+    Backend, BackendError, FORK_PREFIX, SandboxSpec, TemplateInfo, check_id, check_template_name, exchange,
+    read_response,
+};
 
 /// Label put on every container Ekant creates, so leftovers can be found.
 pub const LABEL: &str = "dev.ekant.sandbox";
@@ -46,13 +49,55 @@ const SOCKET_IN_CONTAINER: &str = "/run/ekant/agent.sock";
 /// Outbound connections go here, in the same folder.
 const EGRESS_IN_CONTAINER: &str = "/run/ekant/egress.sock";
 
+/// Repository for saved templates: `ekant-template:<name>`.
+const TEMPLATE_REPO: &str = "ekant-template";
+const TEMPLATE_LABEL: &str = "dev.ekant.template";
+
 pub struct DockerBackend {
     config: DockerConfig,
+    /// CPUs and memory of each live container, which a template keeps.
+    sizes: std::sync::Mutex<std::collections::HashMap<String, (u32, u32)>>,
 }
 
 impl DockerBackend {
     pub fn new(config: DockerConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            sizes: Default::default(),
+        }
+    }
+
+    fn template_image(name: &str) -> String {
+        format!("{TEMPLATE_REPO}:{name}")
+    }
+
+    async fn template_info(&self, name: &str) -> Result<TemplateInfo, BackendError> {
+        let labels = self
+            .docker(&[
+                "image",
+                "inspect",
+                "--format",
+                "{{json .Config.Labels}}",
+                &Self::template_image(name),
+            ])
+            .await
+            .map_err(|_| BackendError::Unsupported(format!("no template named {name}")))?;
+        let labels: std::collections::HashMap<String, String> = serde_json::from_str(&labels).unwrap_or_default();
+        let num = |k: &str| {
+            labels
+                .get(&format!("{TEMPLATE_LABEL}.{k}"))
+                .and_then(|v| v.parse::<u64>().ok())
+        };
+        match (labels.get(TEMPLATE_LABEL), num("cpus"), num("memory_mb")) {
+            (Some(n), Some(cpus), Some(mem)) if n == name => Ok(TemplateInfo {
+                name: name.to_string(),
+                cpus: cpus as u32,
+                memory_mb: mem as u32,
+                created_at: num("created_at").unwrap_or(0),
+                keeps_processes: false,
+            }),
+            _ => Err(BackendError::Unsupported(format!("no template named {name}"))),
+        }
     }
 
     fn name(id: &str) -> String {
@@ -134,6 +179,13 @@ impl Backend for DockerBackend {
                 }
             }
             Err(e) => tracing::warn!("could not list old sandboxes: {e}"),
+        }
+        // Forks that did not finish.
+        let filter = format!("reference={TEMPLATE_REPO}:{FORK_PREFIX}*");
+        if let Ok(images) = self.docker(&["images", "-q", "--filter", &filter]).await {
+            for image in images.split_whitespace() {
+                let _ = self.docker(&["rmi", "-f", image]).await;
+            }
         }
         if let Some(dir) = &self.config.socket_dir
             && let Ok(mut entries) = tokio::fs::read_dir(dir).await
@@ -240,7 +292,13 @@ impl Backend for DockerBackend {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             match self.call(id, &Request::Ping, Duration::from_secs(5)).await {
-                Ok(Response::Pong { .. }) => return Ok(()),
+                Ok(Response::Pong { .. }) => {
+                    self.sizes
+                        .lock()
+                        .expect("sizes lock")
+                        .insert(id.to_string(), (spec.cpus, spec.memory_mb));
+                    return Ok(());
+                }
                 Ok(other) => {
                     let _ = self.destroy(id).await;
                     return Err(BackendError::Start(format!("unexpected answer from agent: {other:?}")));
@@ -273,8 +331,119 @@ impl Backend for DockerBackend {
         }
     }
 
+    async fn pause(&self, id: &str) -> Result<(), BackendError> {
+        check_id(id)?;
+        self.docker(&["pause", &Self::name(id)])
+            .await
+            .map(|_| ())
+            .map_err(BackendError::Transport)
+    }
+
+    async fn resume(&self, id: &str) -> Result<(), BackendError> {
+        check_id(id)?;
+        self.docker(&["unpause", &Self::name(id)])
+            .await
+            .map(|_| ())
+            .map_err(BackendError::Transport)
+    }
+
+    /// Saves the container's files as an image. Running processes are not
+    /// kept: sandboxes started from it begin with the files only.
+    async fn save(&self, id: &str, name: &str) -> Result<TemplateInfo, BackendError> {
+        check_id(id)?;
+        if !name.starts_with(FORK_PREFIX) {
+            check_template_name(name)?;
+        }
+        if self.template_info(name).await.is_ok() {
+            return Err(BackendError::Unsupported(format!(
+                "a template named {name} already exists"
+            )));
+        }
+        let (cpus, memory_mb) = *self
+            .sizes
+            .lock()
+            .expect("sizes lock")
+            .get(id)
+            .ok_or_else(|| BackendError::Transport(format!("no container for {id}")))?;
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let labels = [
+            format!("LABEL {TEMPLATE_LABEL}={name}"),
+            format!("LABEL {TEMPLATE_LABEL}.cpus={cpus}"),
+            format!("LABEL {TEMPLATE_LABEL}.memory_mb={memory_mb}"),
+            format!("LABEL {TEMPLATE_LABEL}.created_at={created_at}"),
+        ];
+        let image = Self::template_image(name);
+        let mut args = vec!["commit", "--pause=true"];
+        for l in &labels {
+            args.push("--change");
+            args.push(l);
+        }
+        let container = Self::name(id);
+        args.push(&container);
+        args.push(&image);
+        self.docker(&args).await.map_err(BackendError::Transport)?;
+        Ok(TemplateInfo {
+            name: name.to_string(),
+            cpus,
+            memory_mb,
+            created_at,
+            keeps_processes: false,
+        })
+    }
+
+    async fn create_from(&self, id: &str, name: &str) -> Result<TemplateInfo, BackendError> {
+        let info = self.template_info(name).await?;
+        let spec = SandboxSpec {
+            image: Some(Self::template_image(name)),
+            cpus: info.cpus,
+            memory_mb: info.memory_mb,
+        };
+        self.create(id, &spec).await?;
+        Ok(info)
+    }
+
+    async fn templates(&self) -> Vec<TemplateInfo> {
+        let filter = format!("label={TEMPLATE_LABEL}");
+        let Ok(out) = self
+            .docker(&["images", "--filter", &filter, "--format", "{{.Repository}}:{{.Tag}}"])
+            .await
+        else {
+            return Vec::new();
+        };
+        let mut list = Vec::new();
+        for image in out.lines() {
+            let Some(name) = image.strip_prefix(&format!("{TEMPLATE_REPO}:")) else {
+                continue;
+            };
+            if name.starts_with(FORK_PREFIX) {
+                continue;
+            }
+            if let Ok(info) = self.template_info(name).await {
+                list.push(info);
+            }
+        }
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        list
+    }
+
+    async fn delete_template(&self, name: &str) -> Result<(), BackendError> {
+        if !name.starts_with(FORK_PREFIX) {
+            check_template_name(name)?;
+            self.template_info(name).await?;
+        }
+        // Containers started from it keep their layers.
+        self.docker(&["rmi", "-f", &Self::template_image(name)])
+            .await
+            .map(|_| ())
+            .map_err(BackendError::Transport)
+    }
+
     async fn destroy(&self, id: &str) -> Result<(), BackendError> {
         check_id(id)?;
+        self.sizes.lock().expect("sizes lock").remove(id);
         let removed = match self.docker(&["rm", "-f", &Self::name(id)]).await {
             Ok(_) => Ok(()),
             Err(e) if e.contains("No such container") => Ok(()),

@@ -54,6 +54,9 @@ pub struct Report {
     pub lifecycle: Stats,
     pub exec: Stats,
     pub pool_take: Stats,
+    /// Time to fork one running sandbox into `forks` copies.
+    pub fork: Stats,
+    pub forks: usize,
     pub parallel: usize,
     pub parallel_total: Duration,
     pub memory_per_sandbox_mb: Option<f64>,
@@ -84,6 +87,12 @@ impl Report {
         out.push_str(&row("First command in a new sandbox", &self.first_exec));
         out.push_str(&row("Start, run `true`, remove (end to end)", &self.lifecycle));
         out.push_str(&row("Command round trip (`true`)", &self.exec));
+        if !self.fork.samples.is_empty() {
+            out.push_str(&row(
+                &format!("Fork a running sandbox into {} (all answering)", self.forks),
+                &self.fork,
+            ));
+        }
         if !self.pool_take.samples.is_empty() {
             out.push_str(&row("Hand out a sandbox from the warm pool", &self.pool_take));
         }
@@ -192,6 +201,30 @@ pub async fn run(backend: Arc<dyn Backend>, limits: Limits, opts: BenchOptions) 
             let _ = manager.destroy(&id).await;
         }
     }
+
+    // Forks of a running sandbox, where the backend can fork.
+    let forks = opts.parallel.clamp(1, crate::manager::MAX_FORKS);
+    let info = manager
+        .create(CreateOptions::default())
+        .await
+        .map_err(|e| e.to_string())?;
+    for _ in 0..opts.runs.min(3) {
+        let t = Instant::now();
+        match manager.fork(&info.id, forks, None).await {
+            Ok(result) => {
+                report.fork.push(t.elapsed());
+                report.forks = forks;
+                for f in result.sandboxes {
+                    let _ = manager.destroy(&f.id).await;
+                }
+            }
+            Err(e) => {
+                tracing::info!("skipping the fork measure: {e}");
+                break;
+            }
+        }
+    }
+    manager.destroy(&info.id).await.map_err(|e| e.to_string())?;
 
     // Warm pool: hand-out time once a started sandbox is waiting.
     let pooled = Manager::new(Arc::clone(&backend), Limits { warm_pool: 1, ..limits });
