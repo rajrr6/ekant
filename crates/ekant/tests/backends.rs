@@ -449,8 +449,19 @@ async fn jail_scenario(backend: &FirecrackerBackend) {
             .expect("uid line");
         assert!(uid >= 900_000, "firecracker runs as {uid}, not a jail user");
         uids.push(uid);
-        let root = std::fs::read_link(format!("/proc/{pid}/root")).unwrap();
-        assert_eq!(root, backend.sandbox_dir(id), "firecracker's root is its own folder");
+        // After pivot_root the link reads "/", so compare the folders themselves.
+        use std::os::unix::fs::MetadataExt;
+        let seen = std::fs::metadata(format!("/proc/{pid}/root")).unwrap();
+        let own = std::fs::metadata(backend.sandbox_dir(id)).unwrap();
+        assert_eq!(
+            (seen.dev(), seen.ino()),
+            (own.dev(), own.ino()),
+            "firecracker's root is its own folder"
+        );
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}/root/etc")).exists(),
+            "the host's files are out of sight"
+        );
         let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
         assert!(
             cgroup.contains("/ekant/ekant-"),
