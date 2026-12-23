@@ -40,6 +40,7 @@ pub fn router(state: AppState) -> Router {
         .route("/sandboxes/{id}/fork", post(fork))
         .route("/sandboxes/{id}/template", post(save_template))
         .route("/templates", get(list_templates))
+        .route("/info", get(info))
         .route("/templates/{name}", axum::routing::delete(delete_template))
         .route("/sandboxes/{id}/files", get(read_file).put(write_file))
         .route("/sandboxes/{id}/network", get(get_network).put(set_network))
@@ -90,6 +91,20 @@ async fn auth(State(state): State<AppState>, headers: HeaderMap, req: Request, n
     } else {
         ApiError(StatusCode::UNAUTHORIZED, "missing or wrong API key".into()).into_response()
     }
+}
+
+/// What a coordinator needs to place sandboxes on this server.
+async fn info(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let m = &state.manager;
+    Json(json!({
+        "node": m.limits().node_name,
+        "backend": m.backend_kind(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "sandboxes": m.count().await,
+        "max_sandboxes": m.limits().max_sandboxes,
+        "network": m.has_network(),
+        "templates": m.templates().await.into_iter().map(|t| t.name).collect::<Vec<_>>(),
+    }))
 }
 
 async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {

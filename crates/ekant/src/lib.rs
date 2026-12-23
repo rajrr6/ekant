@@ -7,5 +7,6 @@
 pub mod api;
 pub mod backend;
 pub mod bench;
+pub mod cluster;
 pub mod egress;
 pub mod manager;

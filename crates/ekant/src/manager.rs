@@ -31,6 +31,9 @@ pub struct Limits {
     pub max_exec_timeout: Duration,
     /// Sandboxes of the default size kept started and ready to hand out.
     pub warm_pool: usize,
+    /// This server's name in a cluster. Sandbox ids carry it, so a
+    /// coordinator knows where each sandbox lives.
+    pub node_name: Option<String>,
 }
 
 impl Default for Limits {
@@ -46,6 +49,7 @@ impl Default for Limits {
             default_exec_timeout: Duration::from_secs(60),
             max_exec_timeout: Duration::from_secs(60 * 60),
             warm_pool: 0,
+            node_name: None,
         }
     }
 }
@@ -267,7 +271,7 @@ impl Manager {
             let spec = this.default_spec();
             loop {
                 while this.pool.lock().await.len() < this.limits.warm_pool {
-                    let id = new_id();
+                    let id = this.new_id();
                     match this.start(&id, Source::Fresh(&spec)).await {
                         Ok(net) => this.pool.lock().await.push((id, net)),
                         Err(e) => {
@@ -292,9 +296,22 @@ impl Manager {
         id
     }
 
+    fn new_id(&self) -> String {
+        let uuid = uuid::Uuid::new_v4().simple();
+        match &self.limits.node_name {
+            Some(node) => format!("sb_{node}-{uuid}"),
+            None => format!("sb_{uuid}"),
+        }
+    }
+
+    /// Live sandboxes, not counting the warm pool.
+    pub async fn count(&self) -> usize {
+        self.sandboxes.lock().await.len()
+    }
+
     /// Whether sandboxes on this server can be given network access.
     pub fn has_network(&self) -> bool {
-        self.backend.egress_socket(&new_id()).is_some()
+        self.backend.egress_socket(&self.new_id()).is_some()
     }
 
     pub fn backend_kind(&self) -> &'static str {
@@ -373,7 +390,10 @@ impl Manager {
             None
         };
         let from_pool = pooled.is_some();
-        let id = pooled.as_ref().map(|(id, _)| id.clone()).unwrap_or_else(new_id);
+        let id = pooled
+            .as_ref()
+            .map(|(id, _)| id.clone())
+            .unwrap_or_else(|| self.new_id());
         let now = unix_now();
         let info = SandboxInfo {
             id: id.clone(),
@@ -592,7 +612,7 @@ impl Manager {
             let mut info = parent.clone();
             let parent_id = id.to_string();
             tasks.spawn(async move {
-                let new = new_id();
+                let new = this.new_id();
                 let now = unix_now();
                 info.id = new.clone();
                 info.created_at = now;
@@ -801,8 +821,20 @@ fn no_network() -> ManagerError {
     )
 }
 
-fn new_id() -> String {
-    format!("sb_{}", uuid::Uuid::new_v4().simple())
+/// Node names: short, so ids stay under the 64-character limit.
+pub fn check_node_name(name: &str) -> Result<(), String> {
+    if (1..=16).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+        Ok(())
+    } else {
+        Err(format!("node names are 1 to 16 lowercase letters and digits: {name:?}"))
+    }
+}
+
+/// The node a sandbox id names, if any: `sb_<node>-<uuid>`.
+pub fn node_of(id: &str) -> Option<&str> {
+    let rest = id.strip_prefix("sb_")?;
+    let (node, uuid) = rest.split_once('-')?;
+    (!node.is_empty() && uuid.len() == 32).then_some(node)
 }
 
 fn check_path(path: &str) -> Result<(), ManagerError> {

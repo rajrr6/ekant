@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use ekant::api::{AppState, router};
 use ekant::backend::{Backend, DockerBackend, DockerConfig, FirecrackerBackend, FirecrackerConfig};
 use ekant::bench::{self, BenchOptions};
+use ekant::cluster::{self, Cluster};
 use ekant::egress::EgressConfig;
 use ekant::manager::{Limits, Manager};
 use tracing_subscriber::EnvFilter;
@@ -25,6 +26,46 @@ enum Commands {
     Serve(Box<ServeArgs>),
     /// Measure start and command times for a backend and print a Markdown table.
     Bench(Box<BenchArgs>),
+    /// Run in front of several `ekant serve` nodes and spread sandboxes
+    /// over them, with the same API as one server.
+    Coordinator(Box<CoordinatorArgs>),
+}
+
+#[derive(clap::Args)]
+struct CoordinatorArgs {
+    /// Address to listen on.
+    #[arg(long, env = "EKANT_LISTEN", default_value = "127.0.0.1:7070")]
+    listen: SocketAddr,
+
+    /// API key that clients send as `Authorization: Bearer <key>`.
+    #[arg(long, env = "EKANT_API_KEY", hide_env_values = true)]
+    api_key: Option<String>,
+
+    /// Turn authentication off. Only allowed on a loopback address.
+    #[arg(long)]
+    no_auth: bool,
+
+    /// A node as NAME=URL, for example `a=http://10.0.0.2:7070`. NAME must
+    /// match the node's own `--node-name`. Repeat for each node.
+    #[arg(long = "node", required = true, value_parser = parse_node)]
+    nodes: Vec<(String, String)>,
+
+    /// API key of the nodes. Defaults to this coordinator's key.
+    #[arg(long, env = "EKANT_NODE_API_KEY", hide_env_values = true)]
+    node_api_key: Option<String>,
+
+    /// Extra certificate authorities (PEM) to trust for https:// nodes.
+    #[arg(long, env = "EKANT_NODE_CA_FILE")]
+    node_ca_file: Option<PathBuf>,
+
+    /// Seconds between health checks of the nodes.
+    #[arg(long, default_value_t = 5)]
+    health_secs: u64,
+}
+
+fn parse_node(s: &str) -> Result<(String, String), String> {
+    let (name, url) = s.split_once('=').ok_or("expected NAME=URL")?;
+    Ok((name.to_string(), url.to_string()))
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -107,6 +148,11 @@ struct ServeArgs {
     #[arg(long, default_value_t = 32)]
     max_sandboxes: usize,
 
+    /// This server's name in a cluster (1 to 16 lowercase letters and
+    /// digits). Sandbox ids carry it, so `ekant coordinator` can route calls.
+    #[arg(long, env = "EKANT_NODE_NAME")]
+    node_name: Option<String>,
+
     /// Sandboxes of the default size kept started, so a request gets one at once.
     #[arg(long, env = "EKANT_WARM_POOL", default_value_t = 0)]
     warm_pool: usize,
@@ -165,6 +211,7 @@ async fn main() -> ExitCode {
     let result = match cli.command {
         Commands::Serve(args) => serve(*args).await,
         Commands::Bench(args) => run_bench(*args).await,
+        Commands::Coordinator(args) => coordinator(*args).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -249,18 +296,58 @@ fn build_backend(args: BackendArgs) -> Result<Arc<dyn Backend>, String> {
     })
 }
 
-async fn serve(args: ServeArgs) -> Result<(), String> {
-    let api_key = match (args.api_key, args.no_auth) {
+fn api_key(key: Option<String>, no_auth: bool, listen: SocketAddr) -> Result<Option<Arc<String>>, String> {
+    Ok(match (key, no_auth) {
         (Some(_), true) => return Err("use either --api-key or --no-auth, not both".into()),
         (Some(k), false) if k.len() < 16 => return Err("the API key must be at least 16 characters".into()),
         (Some(k), false) => Some(Arc::new(k)),
-        (None, true) if args.listen.ip().is_loopback() => {
+        (None, true) if listen.ip().is_loopback() => {
             tracing::warn!("authentication is off; anyone on this machine can run code through Ekant");
             None
         }
         (None, true) => return Err("--no-auth is only allowed on a loopback address".into()),
         (None, false) => return Err("set an API key with --api-key or EKANT_API_KEY".into()),
+    })
+}
+
+async fn coordinator(args: CoordinatorArgs) -> Result<(), String> {
+    let api_key = api_key(args.api_key, args.no_auth, args.listen)?;
+    let node_key = args.node_api_key.or_else(|| api_key.as_deref().cloned());
+    let ca = match &args.node_ca_file {
+        Some(p) => Some(std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?),
+        None => None,
     };
+    let cluster = Cluster::new(args.nodes, node_key, ca.as_deref())?;
+    cluster.refresh().await;
+    for node in cluster.nodes() {
+        let st = node.state();
+        if st.healthy {
+            tracing::info!(node = st.name, url = st.url, backend = ?st.backend, "node ready");
+        } else {
+            tracing::warn!(node = st.name, url = st.url, error = ?st.error, "node not reachable yet");
+        }
+    }
+    let health = cluster.spawn_health(Duration::from_secs(args.health_secs.max(1)));
+    let listener = tokio::net::TcpListener::bind(args.listen)
+        .await
+        .map_err(|e| format!("could not listen on {}: {e}", args.listen))?;
+    tracing::info!(listen = %args.listen, nodes = cluster.nodes().len(), "ekant coordinator is ready");
+    let app = cluster::router(cluster, api_key);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    health.abort();
+    Ok(())
+}
+
+async fn serve(args: ServeArgs) -> Result<(), String> {
+    let api_key = api_key(args.api_key, args.no_auth, args.listen)?;
+    if let Some(name) = &args.node_name {
+        ekant::manager::check_node_name(name)?;
+    }
 
     let limits = Limits {
         max_sandboxes: args.max_sandboxes,
@@ -271,6 +358,7 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
         default_ttl: Duration::from_secs(args.default_ttl_secs),
         max_ttl: Duration::from_secs(args.max_ttl_secs),
         warm_pool: args.warm_pool,
+        node_name: args.node_name.clone(),
         ..Limits::default()
     };
     let backend = build_backend(args.backend)?;
