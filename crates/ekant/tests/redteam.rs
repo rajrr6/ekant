@@ -38,12 +38,15 @@ fn policy(hp: u16, p: u16) -> Policy {
     }
 }
 
+/// Given a command's output and whether it timed out, says whether the
+/// attempt failed.
+type Check = Box<dyn Fn(&str, bool) -> bool + Send + Sync>;
+
 struct Attempt {
     name: &'static str,
     script: String,
     timeout: Option<Duration>,
-    /// Given the command's output, says whether the attempt failed.
-    stopped: Box<dyn Fn(&str, bool) -> bool + Send + Sync>,
+    stopped: Check,
     how: &'static str,
 }
 
