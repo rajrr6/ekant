@@ -60,7 +60,9 @@ so no VM can change a snapshot another VM reads.
   dir on a memory filesystem (`tmpfs`) brings the speed back, at the cost
   of keeping disk copies in memory too.
 - **Starts cost a little more**: the jailer copies the Firecracker binary
-  into each jail and sets up the namespace and cgroup.
+  into each jail and sets up the namespace and cgroup. In CI that was about
+  11 ms more per start (96 ms against 86 ms to start, run and remove), and
+  a fork into 10 took 1.3 s against 0.43 s.
 
 The CI benchmark runs with and without the jailer on every change; see
 [BENCHMARKS.md](BENCHMARKS.md).
