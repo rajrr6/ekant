@@ -11,3 +11,4 @@ pub mod cluster;
 pub mod egress;
 pub mod manager;
 pub mod mcp;
+pub mod ui;

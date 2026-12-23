@@ -34,6 +34,9 @@ pub struct Limits {
     /// This server's name in a cluster. Sandbox ids carry it, so a
     /// coordinator knows where each sandbox lives.
     pub node_name: Option<String>,
+    /// Images a request may name (Docker). Each is an exact name, or a
+    /// prefix ending in `*`. Empty means any.
+    pub allowed_images: Vec<String>,
 }
 
 impl Default for Limits {
@@ -50,6 +53,7 @@ impl Default for Limits {
             max_exec_timeout: Duration::from_secs(60 * 60),
             warm_pool: 0,
             node_name: None,
+            allowed_images: Vec::new(),
         }
     }
 }
@@ -377,6 +381,17 @@ impl Manager {
             && (image.is_empty() || image.starts_with('-') || image.chars().any(char::is_whitespace))
         {
             return Err(ManagerError::Invalid(format!("invalid image name {image:?}")));
+        }
+        if let Some(image) = &opts.image
+            && !l.allowed_images.is_empty()
+            && !l.allowed_images.iter().any(|p| match p.strip_suffix('*') {
+                Some(prefix) => image.starts_with(prefix),
+                None => image == p,
+            })
+        {
+            return Err(ManagerError::Invalid(format!(
+                "image {image:?} is not on this server's list of allowed images"
+            )));
         }
 
         let spec = SandboxSpec {

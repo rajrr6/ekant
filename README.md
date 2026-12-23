@@ -6,12 +6,10 @@ Linux with KVM, or a Docker container for development. Your agent creates a
 sandbox, runs commands, moves files in and out, and throws it away, all
 through one small HTTP API on your own hardware.
 
-> Status: early. Phases 1 to 7 of the [roadmap](ROADMAP.md) are done: the
-> core sandbox, both backends, the API, snapshot starts, a warm pool, a
-> benchmark, network rules, a [red-team demo](docs/REDTEAM.md), pause, fork
-> and templates, a coordinator for many machines, Python and TypeScript
-> clients and an MCP server, with end-to-end tests in CI that boot real
-> microVMs.
+> Status: 0.1.0, not yet released. All eight phases of the
+> [roadmap](ROADMAP.md) are done, with end-to-end tests in CI that boot real
+> microVMs. See the [changelog](CHANGELOG.md) and the
+> [security review](docs/SECURITY-REVIEW.md).
 
 ## Why
 
@@ -42,6 +40,8 @@ you run yourself:
 - **For any agent**: [Python and TypeScript clients](docs/SDKS.md) with no
   dependencies, and `ekant mcp`, an [MCP server](docs/MCP.md) for agents
   that use tools.
+- **Dashboard**: open `/ui` on the server to see sandboxes, run commands,
+  edit network rules and read the call log.
 - **Small**: the server is one binary, and the agent inside each sandbox is
   a 1 MB static binary.
 
@@ -184,8 +184,11 @@ fails inside the sandbox, 429 when the sandbox limit is reached.
 - The API listens on `127.0.0.1` by default and
   refuses to start without an API key unless you pass `--no-auth`, which
   only works on a loopback address.
-- This release starts Firecracker directly. On production hosts, run it
-  under Firecracker's `jailer`; built-in support is on the roadmap.
+- This release starts Firecracker directly, without its `jailer`. On
+  production hosts, run Ekant as a dedicated user with access only to
+  `/dev/kvm` and its work folder; built-in jailer support is next on the
+  roadmap.
+- Use `--allow-image` to limit which images the Docker backend may pull.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for how the pieces fit together.
 

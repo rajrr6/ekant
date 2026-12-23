@@ -20,5 +20,14 @@ Ekant grows in eight phases. Each one ends with tests in CI.
    Kubernetes.
 7. **SDKs** (done): Python and TypeScript clients, and an MCP server so any agent
    can use Ekant as a tool.
-8. **Release**: dashboard, documentation, a security review and v0.1.0 on
-   crates.io.
+8. **Release** (done, publishing is the owner's step): dashboard,
+   documentation, a security review and release steps for v0.1.0.
+
+## Next
+
+- Built-in support for Firecracker's `jailer`.
+- Faster forks with diff snapshots, so the original pauses only for the
+  memory it changed.
+- HTTP/2 and WebSockets through the network proxy, and rules for raw TCP.
+- Images per sandbox on Firecracker, built from container images.
+- Benchmarks on dedicated hardware.

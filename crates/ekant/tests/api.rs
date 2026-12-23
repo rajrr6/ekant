@@ -618,3 +618,105 @@ async fn fork_and_templates() {
     let (status, _) = send(&app, "DELETE", "/v1/templates/with-deps", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn dashboard_is_served_with_a_strict_policy() {
+    let (app, _, _) = setup(Limits::default());
+    for (path, kind) in [
+        ("/ui", "text/html"),
+        ("/ui/app.js", "text/javascript"),
+        ("/ui/app.css", "text/css"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        assert!(resp.headers()["content-type"].to_str().unwrap().starts_with(kind));
+        let csp = resp.headers()["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains("script-src 'self'") && csp.contains("frame-ancestors 'none'"));
+        assert!(!csp.contains("unsafe-inline"));
+    }
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
+    // The page holds no data: everything comes from /v1 with the key.
+    let resp = app
+        .oneshot(Request::get("/ui").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let html = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(!html.contains("<script>") && !html.contains(KEY));
+}
+
+#[tokio::test]
+async fn pages_on_other_sites_cannot_call_the_api() {
+    let (app, _, _) = setup(Limits::default());
+    let call = |origin: Option<&'static str>, host: &'static str| {
+        let app = app.clone();
+        async move {
+            let mut req = Request::post("/v1/sandboxes")
+                .header("authorization", format!("Bearer {KEY}"))
+                .header("host", host);
+            if let Some(o) = origin {
+                req = req.header("origin", o);
+            }
+            app.oneshot(req.body(Body::from("{}")).unwrap()).await.unwrap().status()
+        }
+    };
+    assert_eq!(
+        call(Some("https://evil.example"), "127.0.0.1:7070").await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(call(Some("null"), "127.0.0.1:7070").await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        call(Some("http://127.0.0.1:7070"), "127.0.0.1:7070").await,
+        StatusCode::CREATED
+    );
+    assert_eq!(call(None, "ekant.internal:7070").await, StatusCode::CREATED);
+
+    // Without a key, only loopback host names.
+    let open = router(AppState {
+        manager: Manager::new(Arc::new(InProcess::default()), Limits::default()),
+        api_key: None,
+    });
+    let status = |host: &'static str| {
+        let open = open.clone();
+        async move {
+            let req = Request::get("/v1/sandboxes")
+                .header("host", host)
+                .body(Body::empty())
+                .unwrap();
+            open.oneshot(req).await.unwrap().status()
+        }
+    };
+    assert_eq!(status("localhost:7070").await, StatusCode::OK);
+    assert_eq!(status("127.0.0.1:7070").await, StatusCode::OK);
+    assert_eq!(status("[::1]:7070").await, StatusCode::OK);
+    assert_eq!(status("rebind.attacker.example:7070").await, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn only_allowed_images() {
+    let (app, _, _) = setup(Limits {
+        allowed_images: vec!["alpine:3.20".into(), "registry.internal/agents/*".into()],
+        ..Limits::default()
+    });
+    let (status, _) = send(&app, "POST", "/v1/sandboxes", Some(json!({"image": "alpine:3.20"}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/v1/sandboxes",
+        Some(json!({"image": "registry.internal/agents/py:1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = send(&app, "POST", "/v1/sandboxes", Some(json!({"image": "evil/miner"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("allowed images"));
+}

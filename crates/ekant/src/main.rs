@@ -180,6 +180,12 @@ struct ServeArgs {
     #[arg(long, env = "EKANT_NODE_NAME")]
     node_name: Option<String>,
 
+    /// Images a request may ask for (Docker backend): an exact name, or a
+    /// prefix ending in `*`, such as `registry.internal/agents/*`. Repeat
+    /// for more. Without it, any image may be pulled.
+    #[arg(long = "allow-image")]
+    allowed_images: Vec<String>,
+
     /// Sandboxes of the default size kept started, so a request gets one at once.
     #[arg(long, env = "EKANT_WARM_POOL", default_value_t = 0)]
     warm_pool: usize,
@@ -405,6 +411,7 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
         max_ttl: Duration::from_secs(args.max_ttl_secs),
         warm_pool: args.warm_pool,
         node_name: args.node_name.clone(),
+        allowed_images: args.allowed_images.clone(),
         ..Limits::default()
     };
     let backend = build_backend(args.backend)?;
