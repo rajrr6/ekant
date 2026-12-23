@@ -7,6 +7,9 @@ sandbox, on your own hardware.
 
 - **Core**: Firecracker microVMs on Linux with KVM, or Docker containers.
   Run commands, move files, hard limits, lifetimes. One HTTP API.
+- **Jailer**: `--jailer` runs every Firecracker VM under Firecracker's
+  `jailer`, with its own root folder, its own user and a cgroup with CPU
+  and memory limits.
 - **Speed**: snapshot starts (start, run, remove in about 78 ms on a CI
   runner), a warm pool, a socket channel for Docker, and `ekant bench`.
 - **Network rules**: no network device; calls go through a proxy on the

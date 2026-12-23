@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ekant::backend::{Backend, DockerBackend, DockerConfig, FirecrackerBackend, FirecrackerConfig};
+use ekant::backend::{Backend, DockerBackend, DockerConfig, FirecrackerBackend, FirecrackerConfig, JailerConfig};
 use ekant::egress::{AllowRule, EgressConfig, Policy, SecretRule};
 use ekant::manager::{CreateOptions, Limits, Manager};
 use ekant_proto::ExecRequest;
@@ -308,6 +308,19 @@ async fn red_team_firecracker() {
         work_dir: work_dir.path().to_path_buf(),
         boot_timeout: Duration::from_secs(30),
         snapshots: true,
+        jailer: jailer_from_env(work_dir.path()),
     });
     red_team(Arc::new(backend), None).await;
+}
+
+/// With `EKANT_JAILER_BIN` set (and running as root), VMs run under the jailer.
+fn jailer_from_env(work_dir: &std::path::Path) -> Option<JailerConfig> {
+    env("EKANT_JAILER_BIN").map(|bin| JailerConfig {
+        jailer_bin: bin.into(),
+        uid_start: 900_000,
+        uid_count: 100,
+        gid: 900_000,
+        chroot_base: work_dir.join("jail"),
+        cgroups: true,
+    })
 }

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 mod common;
 
-use ekant::backend::{Backend, DockerBackend, DockerConfig, FirecrackerBackend, FirecrackerConfig};
+use ekant::backend::{Backend, DockerBackend, DockerConfig, FirecrackerBackend, FirecrackerConfig, JailerConfig};
 use ekant::egress::{AllowRule, EgressConfig, Policy, SecretRule};
 use ekant::manager::{CreateOptions, Limits, Manager, ManagerError};
 use ekant_proto::ExecRequest;
@@ -400,7 +400,11 @@ async fn firecracker_backend() {
         work_dir: work_dir.path().to_path_buf(),
         boot_timeout: Duration::from_secs(30),
         snapshots: true,
+        jailer: jailer_from_env(work_dir.path()),
     });
+    if backend.jailed() {
+        jail_scenario(&backend).await;
+    }
     let backend: Arc<dyn Backend> = Arc::new(backend);
     scenario(backend.clone()).await;
     fork_scenario(backend.clone()).await;
@@ -408,4 +412,61 @@ async fn firecracker_backend() {
     if env("EKANT_TEST_NETWORK").is_some() {
         network_scenario(backend, None).await;
     }
+}
+
+/// With `EKANT_JAILER_BIN` set (and running as root), VMs run under the jailer.
+fn jailer_from_env(work_dir: &std::path::Path) -> Option<JailerConfig> {
+    env("EKANT_JAILER_BIN").map(|bin| JailerConfig {
+        jailer_bin: bin.into(),
+        uid_start: 900_000,
+        uid_count: 100,
+        gid: 900_000,
+        chroot_base: work_dir.join("jail"),
+        cgroups: true,
+    })
+}
+
+/// Under the jailer, Firecracker runs as its own unprivileged user, sees
+/// only its own folder and sits in its own cgroup.
+async fn jail_scenario(backend: &FirecrackerBackend) {
+    let spec = ekant::backend::SandboxSpec {
+        image: None,
+        cpus: 1,
+        memory_mb: 256,
+    };
+    backend.cleanup_stale().await;
+    backend.warm_up(&spec).await;
+    let mut uids = Vec::new();
+    for id in ["sb_jail-a", "sb_jail-b"] {
+        backend.create(id, &spec).await.expect("jailed sandbox starts");
+        let pid = backend.process_id(id).await.expect("firecracker pid");
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let uid: u32 = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Uid:"))
+            .and_then(|l| l.split_whitespace().next())
+            .and_then(|u| u.parse().ok())
+            .expect("uid line");
+        assert!(uid >= 900_000, "firecracker runs as {uid}, not a jail user");
+        uids.push(uid);
+        let root = std::fs::read_link(format!("/proc/{pid}/root")).unwrap();
+        assert_eq!(root, backend.sandbox_dir(id), "firecracker's root is its own folder");
+        let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+        assert!(
+            cgroup.contains("/ekant/ekant-"),
+            "firecracker is in its own cgroup: {cgroup}"
+        );
+        let reply = backend
+            .call(id, &ekant_proto::Request::Ping, Duration::from_secs(5))
+            .await
+            .expect("the agent answers");
+        assert!(matches!(reply, ekant_proto::Response::Pong { .. }), "{reply:?}");
+    }
+    assert_ne!(uids[0], uids[1], "each VM has its own user");
+    for id in ["sb_jail-a", "sb_jail-b"] {
+        let dir = backend.sandbox_dir(id);
+        backend.destroy(id).await.unwrap();
+        assert!(!dir.exists(), "the jail is removed");
+    }
+    eprintln!("jail: VMs ran as users {uids:?}, each in its own root folder and cgroup");
 }

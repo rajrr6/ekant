@@ -111,6 +111,22 @@ jobs:
           export EKANT_ROOTFS="$PWD/.firecracker/rootfs.ext4"
           cargo test --locked -p ekant --test backends firecracker_backend -- --nocapture
           EKANT_REDTEAM_REPORT="$GITHUB_STEP_SUMMARY" cargo test --locked -p ekant --test redteam red_team_firecracker -- --nocapture
+      - name: Run the end-to-end test under the jailer
+        env:
+          EKANT_TEST_FIRECRACKER: "1"
+          EKANT_TEST_NETWORK: "1"
+        run: |
+          export EKANT_FIRECRACKER_BIN="$PWD/.firecracker/firecracker"
+          export EKANT_JAILER_BIN="$PWD/.firecracker/jailer"
+          export EKANT_KERNEL="$PWD/.firecracker/vmlinux"
+          export EKANT_ROOTFS="$PWD/.firecracker/rootfs.ext4"
+          # The jailer needs root, so run the built test binaries with sudo.
+          tests=$(cargo test --locked -p ekant --test backends --test redteam --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .executable != null) | "\(.target.name)=\(.executable)"')
+          bin() { printf '%s\n' "$tests" | sed -n "s/^$1=//p"; }
+          keep=EKANT_TEST_FIRECRACKER,EKANT_TEST_NETWORK,EKANT_FIRECRACKER_BIN,EKANT_JAILER_BIN,EKANT_KERNEL,EKANT_ROOTFS
+          sudo --preserve-env="$keep" "$(bin backends)" firecracker_backend --nocapture
+          sudo --preserve-env="$keep" "$(bin redteam)" red_team_firecracker --nocapture
       - name: Benchmark Ekant
         run: |
           cargo build --release --locked -p ekant
@@ -121,6 +137,11 @@ jobs:
             --firecracker-bin .firecracker/firecracker --kernel .firecracker/vmlinux \
             --rootfs .firecracker/rootfs.ext4 --work-dir "$RUNNER_TEMP/ekant-cold" \
             | sed 's/^### Ekant benchmark: firecracker backend/### Ekant benchmark: firecracker backend, cold boot (no snapshot)/' \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          sudo ./target/release/ekant bench --backend firecracker --jailer "$PWD/.firecracker/jailer" \
+            --firecracker-bin "$PWD/.firecracker/firecracker" --kernel .firecracker/vmlinux \
+            --rootfs .firecracker/rootfs.ext4 --work-dir "$RUNNER_TEMP/ekant-jailed" \
+            | sed 's/^### Ekant benchmark: firecracker backend/### Ekant benchmark: firecracker backend, under the jailer/' \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Install gVisor for comparison
         continue-on-error: true
