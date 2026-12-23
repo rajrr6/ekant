@@ -1,15 +1,17 @@
 //! `ekant-agent` runs inside every sandbox.
 //!
 //! Modes:
-//! - `ekant-agent init [--listen PATH]`: PID 1 in a Docker sandbox. Reaps
-//!   orphaned processes; with `--listen`, also serves requests on a Unix
-//!   socket from a child process.
+//! - `ekant-agent init [--listen PATH] [--egress PATH]`: PID 1 in a Docker
+//!   sandbox. Reaps orphaned processes; with `--listen`, also serves
+//!   requests on a Unix socket from a child process; with `--egress`, passes
+//!   outbound proxy connections on 127.0.0.1:3128 to that Unix socket.
 //! - `ekant-agent unix PATH`: serves requests on a Unix socket.
 //! - `ekant-agent stdio`: serves one request on stdin and stdout. The Docker
 //!   backend runs it with `docker exec` for each call.
 //! - `ekant-agent vsock [port]`: serves requests on a vsock port.
 //! - no arguments as PID 1: boots a microVM. Mounts the basic filesystems,
-//!   starts the vsock server as a child and reaps everything else.
+//!   brings up loopback, passes outbound proxy connections to the host over
+//!   vsock, starts the vsock server as a child and reaps everything else.
 
 use std::env;
 use std::ffi::CString;
@@ -20,32 +22,15 @@ use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::Duration;
 
-use ekant_proto::AGENT_VSOCK_PORT;
+use ekant_proto::{AGENT_VSOCK_PORT, EGRESS_VSOCK_PORT};
+
+mod egress;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let mode = args.get(1).map(String::as_str);
     let result = match mode {
-        Some("init") => match (args.get(2).map(String::as_str), args.get(3)) {
-            // Serve on a Unix socket from a child process, and reap the rest.
-            (Some("--listen"), Some(path)) => {
-                let me = env::current_exe().unwrap_or_else(|_| "/.ekant-agent".into());
-                let path = path.clone();
-                let start =
-                    move || -> io::Result<u32> { Command::new(&me).arg("unix").arg(&path).spawn().map(|c| c.id()) };
-                match start() {
-                    Ok(first) => {
-                        reap_forever(Some((first, Box::new(start))));
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-            _ => {
-                reap_forever(None);
-                Ok(())
-            }
-        },
+        Some("init") => init(&args[2..]),
         Some("unix") => match args.get(2) {
             Some(path) => serve_unix(path),
             None => Err(io::Error::other("usage: ekant-agent unix PATH")),
@@ -63,7 +48,9 @@ fn main() -> ExitCode {
         // PID 1 also means "boot a microVM".
         _ if std::process::id() == 1 => vm_init(),
         _ => {
-            eprintln!("usage: ekant-agent init [--listen PATH] | stdio | unix PATH | vsock [port] | version");
+            eprintln!(
+                "usage: ekant-agent init [--listen PATH] [--egress PATH] | stdio | unix PATH | vsock [port] | version"
+            );
             return ExitCode::from(2);
         }
     };
@@ -74,6 +61,29 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn init(args: &[String]) -> io::Result<()> {
+    let mut listen = None;
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        match (flag.as_str(), it.next()) {
+            ("--listen", Some(path)) => listen = Some(path.clone()),
+            ("--egress", Some(path)) => egress::spawn(egress::Target::Unix(path.into())),
+            _ => return Err(io::Error::other(format!("unknown init argument {flag:?}"))),
+        }
+    }
+    match listen {
+        // Serve on a Unix socket from a child process, and reap the rest.
+        Some(path) => {
+            let me = env::current_exe().unwrap_or_else(|_| "/.ekant-agent".into());
+            let start = move || -> io::Result<u32> { Command::new(&me).arg("unix").arg(&path).spawn().map(|c| c.id()) };
+            let first = start()?;
+            reap_forever(Some((first, Box::new(start))));
+        }
+        None => reap_forever(None),
+    }
+    Ok(())
 }
 
 /// Starts a process and returns its pid.
@@ -124,6 +134,14 @@ fn vm_init() -> io::Result<()> {
         env::set_var("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
         env::set_var("HOME", "/root");
     }
+    let _ = std::fs::create_dir_all("/run/ekant");
+    if let Err(e) = egress::loopback_up() {
+        eprintln!("ekant-agent: could not bring up loopback: {e}");
+    }
+    egress::spawn(egress::Target::Vsock {
+        cid: libc::VMADDR_CID_HOST,
+        port: EGRESS_VSOCK_PORT,
+    });
     let me = env::current_exe().unwrap_or_else(|_| "/sbin/ekant-agent".into());
     let start = move || -> io::Result<u32> { Command::new(&me).arg("vsock").spawn().map(|c| c.id()) };
     let first = start()?;

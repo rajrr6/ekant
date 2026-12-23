@@ -1,5 +1,6 @@
 //! Docker backend. Each sandbox is a container with no network, with the
-//! static agent copied in as its PID 1. Calls go through `docker exec`.
+//! static agent copied in as its PID 1. Calls reach the agent on a Unix
+//! socket in a folder mounted into the container, or through `docker exec`.
 //!
 //! Containers share the host kernel, so this backend is for development and
 //! for machines without KVM. Use Firecracker for code you do not trust.
@@ -42,6 +43,8 @@ pub struct DockerConfig {
 
 /// Socket path inside the container, in the mounted folder.
 const SOCKET_IN_CONTAINER: &str = "/run/ekant/agent.sock";
+/// Outbound connections go here, in the same folder.
+const EGRESS_IN_CONTAINER: &str = "/run/ekant/egress.sock";
 
 pub struct DockerBackend {
     config: DockerConfig,
@@ -143,6 +146,10 @@ impl Backend for DockerBackend {
         }
     }
 
+    fn egress_socket(&self, id: &str) -> Option<PathBuf> {
+        self.sandbox_dir(id).map(|d| d.join("egress.sock"))
+    }
+
     async fn warm_up(&self, default: &SandboxSpec) {
         let image = default.image.as_deref().unwrap_or(&self.config.default_image);
         if self.docker(&["image", "inspect", image]).await.is_err() {
@@ -193,7 +200,13 @@ impl Backend for DockerBackend {
             tokio::fs::create_dir_all(dir)
                 .await
                 .map_err(|e| BackendError::Start(format!("{}: {e}", dir.display())))?;
-            tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            // The folder above keeps other host users out. This one is open
+            // so a container running as an unprivileged user can still make
+            // its sockets and read its files here.
+            if let Some(parent) = dir.parent() {
+                let _ = tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).await;
+            }
+            tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777))
                 .await
                 .map_err(|e| BackendError::Start(e.to_string()))?;
             create.push("--volume".into());
@@ -204,6 +217,8 @@ impl Backend for DockerBackend {
         if dir.is_some() {
             create.push("--listen".into());
             create.push(SOCKET_IN_CONTAINER.into());
+            create.push("--egress".into());
+            create.push(EGRESS_IN_CONTAINER.into());
         }
         let create: Vec<&str> = create.iter().map(String::as_str).collect();
         if let Err(e) = self.docker(&create).await {

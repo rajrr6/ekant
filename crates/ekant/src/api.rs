@@ -19,6 +19,7 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 
 use crate::backend::BackendError;
+use crate::egress::Policy;
 use crate::manager::{CreateOptions, Manager, ManagerError};
 
 #[derive(Clone)]
@@ -34,6 +35,8 @@ pub fn router(state: AppState) -> Router {
         .route("/sandboxes/{id}", get(get_one).delete(destroy))
         .route("/sandboxes/{id}/exec", post(exec))
         .route("/sandboxes/{id}/files", get(read_file).put(write_file))
+        .route("/sandboxes/{id}/network", get(get_network).put(set_network))
+        .route("/sandboxes/{id}/network/log", get(network_log))
         .layer(middleware::from_fn_with_state(state.clone(), auth))
         .layer(DefaultBodyLimit::max(MAX_FILE_BYTES + 1024));
     Router::new()
@@ -93,6 +96,7 @@ struct CreateBody {
     cpus: Option<u32>,
     memory_mb: Option<u32>,
     ttl_secs: Option<u64>,
+    network: Option<Policy>,
 }
 
 async fn create(State(state): State<AppState>, body: Bytes) -> Result<impl IntoResponse, ApiError> {
@@ -108,6 +112,7 @@ async fn create(State(state): State<AppState>, body: Bytes) -> Result<impl IntoR
             cpus: body.cpus,
             memory_mb: body.memory_mb,
             ttl: body.ttl_secs.map(Duration::from_secs),
+            network: body.network,
         })
         .await?;
     Ok((StatusCode::CREATED, Json(info)))
@@ -124,6 +129,23 @@ async fn get_one(State(state): State<AppState>, Path(id): Path<String>) -> Resul
 async fn destroy(State(state): State<AppState>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     state.manager.destroy(&id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_network(State(state): State<AppState>, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(state.manager.network(&id).await?))
+}
+
+async fn set_network(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let policy: Policy = json_body(&body)?;
+    Ok(Json(state.manager.set_network(&id, policy).await?))
+}
+
+async fn network_log(State(state): State<AppState>, Path(id): Path<String>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(json!({ "calls": state.manager.network_log(&id).await? })))
 }
 
 /// A command as a list of arguments, or a string run with `sh -c`.

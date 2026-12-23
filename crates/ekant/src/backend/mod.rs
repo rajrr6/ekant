@@ -55,6 +55,13 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Stops the sandbox and frees everything it used. Must be safe to call
     /// for a sandbox that is already gone.
+    /// Host path of the Unix socket where this sandbox's outbound
+    /// connections arrive. `None` means this backend cannot give sandboxes
+    /// network access.
+    fn egress_socket(&self, _id: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+
     async fn destroy(&self, id: &str) -> Result<(), BackendError>;
 }
 
