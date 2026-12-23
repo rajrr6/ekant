@@ -1,0 +1,5 @@
+/target
+*.ext4
+/vmlinux*
+/firecracker
+/.firecracker

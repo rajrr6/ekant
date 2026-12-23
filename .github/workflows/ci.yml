@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MUSL: x86_64-unknown-linux-musl
+
+jobs:
+  test:
+    name: fmt, clippy, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  licenses:
+    name: licenses and advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  docker:
+    name: docker backend end to end
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the static agent
+        run: cargo build --release --locked -p ekant-agent --target "$MUSL"
+      - name: Run the end-to-end test
+        env:
+          EKANT_TEST_DOCKER: "1"
+        run: |
+          export EKANT_AGENT_PATH="$PWD/target/$MUSL/release/ekant-agent"
+          cargo test --locked -p ekant --test backends docker_backend -- --nocapture
+
+  firecracker:
+    name: firecracker backend end to end (KVM)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Give the runner access to KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Download Firecracker and a guest kernel
+        run: scripts/fetch-firecracker.sh .firecracker
+      - name: Build the static agent
+        run: cargo build --release --locked -p ekant-agent --target "$MUSL"
+      - name: Build the root filesystem
+        run: |
+          sudo images/build-rootfs.sh "target/$MUSL/release/ekant-agent" .firecracker/rootfs.ext4 alpine:3.20 256
+          sudo chmod a+r .firecracker/rootfs.ext4
+      - name: Run the end-to-end test
+        env:
+          EKANT_TEST_FIRECRACKER: "1"
+        run: |
+          export EKANT_FIRECRACKER_BIN="$PWD/.firecracker/firecracker"
+          export EKANT_KERNEL="$PWD/.firecracker/vmlinux"
+          export EKANT_ROOTFS="$PWD/.firecracker/rootfs.ext4"
+          cargo test --locked -p ekant --test backends firecracker_backend -- --nocapture

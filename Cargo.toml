@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["crates/ekant-proto", "crates/ekant-agent", "crates/ekant"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/rajrr6/ekant"
+rust-version = "1.85"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

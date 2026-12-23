@@ -1,0 +1,20 @@
+Ekant
+Copyright 2026 The Ekant Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Ekant runs, but does not include, the following third-party software, each
+under its own license:
+
+- Firecracker (https://github.com/firecracker-microvm/firecracker)
+  Licensed under the Apache License, Version 2.0.
+- Docker Engine (https://github.com/moby/moby)
+  Licensed under the Apache License, Version 2.0.
+
+All Rust dependencies are fetched by Cargo under permissive licenses (MIT,
+Apache-2.0, BSD, ISC, Zlib, CC0 and similar). `cargo deny check licenses`
+checks this in CI against the allow list in deny.toml.
+
+Firecracker is a trademark of Amazon.com, Inc. or its affiliates. Docker is a
+trademark of Docker, Inc. Ekant is an independent project and is not
+affiliated with or endorsed by Amazon Web Services, Docker, Inc. or E2B.

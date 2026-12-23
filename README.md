@@ -1,1 +1,131 @@
-# ekant
+# Ekant
+
+**Self-hosted sandboxes for AI agents.** Ekant (Hindi for "isolation")
+gives each agent task its own throwaway machine: a Firecracker microVM on
+Linux with KVM, or a Docker container for development. Your agent creates a
+sandbox, runs commands, moves files in and out, and throws it away, all
+through one small HTTP API on your own hardware.
+
+> Status: early. Phase 1 of the [roadmap](ROADMAP.md) is done: the core
+> sandbox, both backends, the API and end-to-end tests in CI that boot a
+> real microVM. Network access, snapshots and SDKs come next.
+
+## Why
+
+Agents now run shell commands, install packages and execute code they wrote
+themselves. That code should not run on your laptop or your API server.
+Hosted sandboxes exist, but many teams, banks and fintechs among them,
+cannot send code or data to a third party. Ekant is a single Rust binary
+you run yourself:
+
+- **Real isolation**: one microVM per sandbox, with its own kernel.
+- **No network by default**: sandboxes start with no network device at all.
+  Phase 3 adds access through [Dwarpal](https://github.com/rajrr6/dwarpal),
+  with rules per domain, method and path, and a log of every call.
+- **Hard limits**: CPUs, memory, processes, command timeouts that kill the
+  whole process group, capped output, and a lifetime after which the
+  sandbox is removed.
+- **Small**: the server is one binary, and the agent inside each sandbox is
+  a 1 MB static binary.
+
+## Quick start (Docker backend)
+
+```sh
+# Build the server and the static agent that goes inside each sandbox.
+cargo build --release -p ekant
+rustup target add x86_64-unknown-linux-musl
+cargo build --release -p ekant-agent --target x86_64-unknown-linux-musl
+
+export EKANT_API_KEY=$(openssl rand -hex 24)
+./target/release/ekant serve \
+  --agent-path target/x86_64-unknown-linux-musl/release/ekant-agent
+```
+
+```sh
+H="Authorization: Bearer $EKANT_API_KEY"
+
+# Create a sandbox (alpine:3.20 unless you name an image).
+ID=$(curl -s -H "$H" -X POST localhost:7070/v1/sandboxes \
+  -d '{"image": "python:3.12-alpine", "memory_mb": 512, "ttl_secs": 600}' | jq -r .id)
+
+# Run a command: a list of arguments, or a string run with sh -c.
+curl -s -H "$H" -X POST localhost:7070/v1/sandboxes/$ID/exec \
+  -d '{"cmd": ["python3", "-c", "print(6 * 7)"], "timeout_secs": 30}'
+# {"exit_code":0,"stdout":"42\n","stderr":"","timed_out":false,...}
+
+# Copy a file in, and back out.
+curl -s -H "$H" -X PUT --data-binary @agent.py "localhost:7070/v1/sandboxes/$ID/files?path=/work/agent.py"
+curl -s -H "$H" "localhost:7070/v1/sandboxes/$ID/files?path=/work/agent.py"
+
+# Remove it. Sandboxes are also removed when their ttl_secs runs out.
+curl -s -H "$H" -X DELETE localhost:7070/v1/sandboxes/$ID
+```
+
+## Firecracker backend
+
+Needs Linux with KVM (`/dev/kvm`).
+
+```sh
+scripts/fetch-firecracker.sh .firecracker      # Firecracker binary and a guest kernel
+sudo images/build-rootfs.sh \
+  target/x86_64-unknown-linux-musl/release/ekant-agent .firecracker/rootfs.ext4 alpine:3.20
+
+./target/release/ekant serve --backend firecracker \
+  --firecracker-bin .firecracker/firecracker \
+  --kernel .firecracker/vmlinux \
+  --rootfs .firecracker/rootfs.ext4 \
+  --work-dir /var/lib/ekant
+```
+
+`build-rootfs.sh` turns any container image into the VM's root filesystem,
+so a sandbox with Python is `images/build-rootfs.sh AGENT out.ext4 python:3.12-alpine`.
+
+## API
+
+All routes under `/v1` need `Authorization: Bearer <key>`.
+
+| Method | Path | What it does |
+|---|---|---|
+| `POST` | `/v1/sandboxes` | Create. Body (all optional): `image`, `cpus`, `memory_mb`, `ttl_secs`. |
+| `GET` | `/v1/sandboxes` | List live sandboxes. |
+| `GET` | `/v1/sandboxes/{id}` | One sandbox. |
+| `DELETE` | `/v1/sandboxes/{id}` | Remove now. |
+| `POST` | `/v1/sandboxes/{id}/exec` | Run a command. Body: `cmd`, `env`, `cwd`, `stdin`, `timeout_secs`. |
+| `PUT` | `/v1/sandboxes/{id}/files?path=/abs/path&mode=755` | Write the request body to a file (up to 64 MiB). |
+| `GET` | `/v1/sandboxes/{id}/files?path=/abs/path` | Read a file. |
+| `GET` | `/healthz` | Health check, no key needed. |
+
+Errors come back as `{"error": "..."}` with a fitting status: 400 for a bad
+request, 404 for an unknown sandbox, 422 when the command or file operation
+fails inside the sandbox, 429 when the sandbox limit is reached.
+
+## Security model
+
+- Use the **Firecracker** backend for code you do not trust. The Docker
+  backend shares the host kernel and is meant for development.
+- Sandboxes have no network. The API listens on `127.0.0.1` by default and
+  refuses to start without an API key unless you pass `--no-auth`, which
+  only works on a loopback address.
+- This release starts Firecracker directly. On production hosts, run it
+  under Firecracker's `jailer`; built-in support is on the roadmap.
+
+See [docs/DESIGN.md](docs/DESIGN.md) for how the pieces fit together.
+
+## Development
+
+```sh
+cargo test --workspace                     # unit and API tests
+
+# End to end with Docker
+cargo build --release -p ekant-agent --target x86_64-unknown-linux-musl
+EKANT_TEST_DOCKER=1 \
+EKANT_AGENT_PATH=$PWD/target/x86_64-unknown-linux-musl/release/ekant-agent \
+  cargo test -p ekant --test backends -- --nocapture
+```
+
+CI runs formatting, clippy, all tests, a license and advisory check, and
+both end-to-end tests, the Firecracker one on a runner with KVM.
+
+## License
+
+Apache 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

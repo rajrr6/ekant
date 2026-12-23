@@ -1,0 +1,15 @@
+[package]
+name = "ekant-agent"
+description = "The small process inside each Ekant sandbox that runs commands and moves files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ekant-proto = { path = "../ekant-proto", version = "0.1.0" }
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
