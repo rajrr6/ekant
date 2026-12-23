@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ekant</title>
+<link rel="stylesheet" href="/ui/app.css">
+<script src="/ui/app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Ekant</h1>
+  <span id="where"></span>
+  <form id="login">
+    <input id="key" type="password" placeholder="API key" autocomplete="off" aria-label="API key">
+    <button>Connect</button>
+  </form>
+  <button id="logout" hidden>Forget key</button>
+</header>
+<main hidden id="app">
+  <section>
+    <div class="bar">
+      <h2>Sandboxes</h2>
+      <form id="create">
+        <input id="c-template" placeholder="template (optional)" aria-label="Template">
+        <input id="c-ttl" type="number" min="1" placeholder="ttl seconds" aria-label="Lifetime in seconds">
+        <button>New sandbox</button>
+      </form>
+    </div>
+    <table>
+      <thead><tr><th>Id</th><th>Node</th><th>Size</th><th>Expires</th><th>State</th><th></th></tr></thead>
+      <tbody id="sandboxes"></tbody>
+    </table>
+  </section>
+  <section id="detail" hidden>
+    <div class="bar"><h2 id="d-title"></h2><button id="d-close">Close</button></div>
+    <form id="run">
+      <input id="cmd" placeholder="command, run with sh -c" aria-label="Command">
+      <button>Run</button>
+    </form>
+    <pre id="out"></pre>
+    <h3>Network rules</h3>
+    <p class="hint">Secret values are write-only: they are never shown, and saving rules here replaces them, so include them again when you save.</p>
+    <textarea id="rules" rows="8" spellcheck="false" aria-label="Network rules"></textarea>
+    <button id="save-rules">Save rules</button>
+    <h3>Outbound calls</h3>
+    <table>
+      <thead><tr><th>Time</th><th>Call</th><th>Result</th></tr></thead>
+      <tbody id="calls"></tbody>
+    </table>
+  </section>
+  <section>
+    <h2>Templates</h2>
+    <table>
+      <thead><tr><th>Name</th><th>Node</th><th>Size</th><th>Keeps processes</th><th></th></tr></thead>
+      <tbody id="templates"></tbody>
+    </table>
+  </section>
+  <section id="nodes-section" hidden>
+    <h2>Nodes</h2>
+    <table>
+      <thead><tr><th>Name</th><th>URL</th><th>Health</th><th>Sandboxes</th></tr></thead>
+      <tbody id="nodes"></tbody>
+    </table>
+  </section>
+  <p id="error" role="alert"></p>
+</main>
+</body>
+</html>

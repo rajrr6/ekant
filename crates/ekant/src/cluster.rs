@@ -287,6 +287,7 @@ pub fn router(cluster: Arc<Cluster>, api_key: Option<Arc<String>>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .nest("/v1", v1)
+        .merge(crate::ui::routes())
         .with_state(state)
 }
 
@@ -295,6 +296,9 @@ fn error(status: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 async fn auth(State(state): State<CoordState>, headers: HeaderMap, req: Request, next: Next) -> Response {
+    if let Err(why) = crate::api::browser_check(&headers, state.api_key.is_none()) {
+        return error(StatusCode::FORBIDDEN, why);
+    }
     let Some(key) = &state.api_key else {
         return next.run(req).await;
     };

@@ -50,6 +50,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .nest("/v1", v1)
+        .merge(crate::ui::routes())
         .with_state(state)
 }
 
@@ -77,7 +78,33 @@ impl From<ManagerError> for ApiError {
     }
 }
 
+/// Refuses calls a web page in a browser sent to another site: a page may
+/// not make the browser call this API, which runs code. The dashboard is on
+/// the same origin and passes. Without a key, also refuses any host name but
+/// a loopback one, so a DNS name pointed at 127.0.0.1 cannot reach it.
+pub(crate) fn browser_check(headers: &HeaderMap, open: bool) -> Result<(), &'static str> {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let origin = origin.to_str().unwrap_or("");
+        let origin_host = origin.split_once("://").map(|(_, h)| h).unwrap_or("");
+        if origin_host.is_empty() || !origin_host.eq_ignore_ascii_case(host) {
+            return Err("cross-site requests are refused");
+        }
+    }
+    if open {
+        let name = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+        let loopback = name.eq_ignore_ascii_case("localhost") || name == "[::1]" || name.starts_with("127.");
+        if !loopback {
+            return Err("without an API key, only localhost may call this server");
+        }
+    }
+    Ok(())
+}
+
 async fn auth(State(state): State<AppState>, headers: HeaderMap, req: Request, next: Next) -> Response {
+    if let Err(why) = browser_check(&headers, state.api_key.is_none()) {
+        return ApiError(StatusCode::FORBIDDEN, why.into()).into_response();
+    }
     let Some(key) = &state.api_key else {
         return next.run(req).await;
     };

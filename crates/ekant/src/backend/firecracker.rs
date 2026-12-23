@@ -306,6 +306,12 @@ impl FirecrackerBackend {
     }
 }
 
+/// Makes `dir` readable by its owner only.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -443,6 +449,15 @@ impl Backend for FirecrackerBackend {
     }
 
     async fn cleanup_stale(&self) {
+        // Sandbox folders hold sockets to each VM's agent and Firecracker's
+        // API, and saved memory: keep other users of this host out.
+        for dir in [Some(self.config.work_dir.clone()), self.fork_root()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = private_dir(&dir);
+        }
         let Ok(mut entries) = tokio::fs::read_dir(&self.config.work_dir).await else {
             return;
         };
@@ -547,6 +562,9 @@ impl Backend for FirecrackerBackend {
         tokio::fs::create_dir_all(&target)
             .await
             .map_err(|e| BackendError::Transport(format!("{}: {e}", target.display())))?;
+        if let Some(parent) = target.parent() {
+            private_dir(parent).map_err(|e| BackendError::Transport(format!("{}: {e}", parent.display())))?;
+        }
         let started = Instant::now();
         self.set_state(id, "Paused").await?;
         let saved = async {

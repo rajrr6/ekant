@@ -26,6 +26,8 @@ pub use rules::{AllowRule, Policy, PolicyView, SecretRule};
 
 /// Calls kept in each sandbox's log; older ones are dropped.
 pub const LOG_LIMIT: usize = 1000;
+/// Longest path, host or method kept in a log entry.
+const MAX_LOG_FIELD: usize = 1024;
 
 /// Settings shared by every sandbox on this server.
 pub struct EgressConfig {
@@ -163,7 +165,18 @@ impl SandboxNet {
         self.log.lock().expect("log lock").iter().cloned().collect()
     }
 
-    pub(crate) fn record(&self, entry: LogEntry) {
+    pub(crate) fn record(&self, mut entry: LogEntry) {
+        // Keep the log small whatever the sandbox sends.
+        for field in [&mut entry.path, &mut entry.host, &mut entry.method] {
+            if field.len() > MAX_LOG_FIELD {
+                let mut cut = MAX_LOG_FIELD;
+                while !field.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                field.truncate(cut);
+                field.push('…');
+            }
+        }
         if entry.allowed {
             tracing::info!(sandbox = %self.id, method = %entry.method, host = %entry.host, path = %entry.path,
                 status = ?entry.status, "outbound call");
