@@ -16,7 +16,7 @@ Ekant grows in eight phases. Each one ends with tests in CI.
    reach blocked sites, and every attempt is stopped and logged.
 5. **Pause, resume and fork** (done): save a running VM, copy it, and start new
    sandboxes from saved templates.
-6. **Many machines**: spread sandboxes over several hosts without
+6. **Many machines** (done): spread sandboxes over several hosts without
    Kubernetes.
 7. **SDKs**: Python and TypeScript clients, and an MCP server so any agent
    can use Ekant as a tool.

@@ -60,6 +60,10 @@ jobs:
           export EKANT_AGENT_PATH="$PWD/target/$MUSL/release/ekant-agent"
           cargo test --locked -p ekant --test backends docker -- --nocapture --test-threads 1
           EKANT_REDTEAM_REPORT="$GITHUB_STEP_SUMMARY" cargo test --locked -p ekant --test redteam red_team_docker -- --nocapture
+      - name: Cluster smoke test (two nodes and a coordinator)
+        run: |
+          cargo build --release --locked -p ekant
+          scripts/cluster-smoke.sh target/release/ekant "target/$MUSL/release/ekant-agent"
       - name: Benchmark
         run: |
           cargo build --release --locked -p ekant
