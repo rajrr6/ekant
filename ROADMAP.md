@@ -1,0 +1,24 @@
+# Roadmap
+
+Ekant grows in eight phases. Each one ends with tests in CI.
+
+1. **Core** (this release): create a sandbox, run commands, copy files in
+   and out, remove it. Firecracker microVMs on Linux with KVM, Docker for
+   development. REST API with an API key. CI boots a real microVM.
+2. **Speed**: a pool of pre-started VMs and snapshot restore, with a
+   published boot-time benchmark against Docker and other self-hosted
+   sandboxes.
+3. **Network rules**: optional network access through
+   [Dwarpal](https://github.com/rajrr6/dwarpal), which allows calls by
+   domain, method and path, adds API keys on the way out so the code never
+   sees them, and logs every call.
+4. **Red-team demo**: an agent inside a sandbox tries to leak a secret and
+   reach blocked sites, and every attempt is stopped and logged.
+5. **Pause, resume and fork**: save a running VM, copy it, and start new
+   sandboxes from saved templates.
+6. **Many machines**: spread sandboxes over several hosts without
+   Kubernetes.
+7. **SDKs**: Python and TypeScript clients, and an MCP server so any agent
+   can use Ekant as a tool.
+8. **Release**: dashboard, documentation, a security review and v0.1.0 on
+   crates.io.
