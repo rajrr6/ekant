@@ -219,7 +219,13 @@ fn build_backend(args: BackendArgs) -> Result<Arc<dyn Backend>, String> {
             std::fs::create_dir_all(&args.work_dir)
                 .map_err(|e| format!("could not create {}: {e}", args.work_dir.display()))?;
             Arc::new(FirecrackerBackend::new(FirecrackerConfig {
-                firecracker_bin: args.firecracker_bin,
+                // A bare name is looked up on PATH; anything with a slash is
+                // made absolute, because Firecracker runs in each sandbox's folder.
+                firecracker_bin: if args.firecracker_bin.components().count() > 1 {
+                    absolute(args.firecracker_bin)?
+                } else {
+                    args.firecracker_bin
+                },
                 kernel: absolute(kernel)?,
                 rootfs: absolute(rootfs)?,
                 work_dir: absolute(args.work_dir)?,

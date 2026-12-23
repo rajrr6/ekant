@@ -60,7 +60,12 @@ pub struct Report {
 }
 
 fn ms(d: Duration) -> String {
-    format!("{:.1} ms", d.as_secs_f64() * 1000.0)
+    let ms = d.as_secs_f64() * 1000.0;
+    if ms < 10.0 {
+        format!("{ms:.2} ms")
+    } else {
+        format!("{ms:.1} ms")
+    }
 }
 
 impl Report {
@@ -132,6 +137,7 @@ pub async fn run(backend: Arc<dyn Backend>, limits: Limits, opts: BenchOptions) 
     report.warm_up = started.elapsed();
 
     for _ in 0..opts.runs {
+        let cycle = Instant::now();
         let t = Instant::now();
         let info = manager
             .create(CreateOptions::default())
@@ -145,6 +151,7 @@ pub async fn run(backend: Arc<dyn Backend>, limits: Limits, opts: BenchOptions) 
             .map_err(|e| e.to_string())?;
         report.first_exec.push(t.elapsed());
         manager.destroy(&info.id).await.map_err(|e| e.to_string())?;
+        report.lifecycle.push(cycle.elapsed());
     }
 
     let info = manager

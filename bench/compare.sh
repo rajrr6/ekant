@@ -33,10 +33,10 @@ echo
 echo "| Start, run \`true\`, remove | p50 | p95 | Runs |"
 echo "|---|---|---|---|"
 measure "Docker (runc), \`docker run --rm\`" docker run --rm --network none "$image" true
-if docker info 2> /dev/null | grep -q runsc; then
+if docker run --rm --runtime=runsc --network none "$image" dmesg 2> /dev/null | grep -qi gvisor; then
   measure "gVisor (runsc), \`docker run --runtime=runsc\`" docker run --rm --runtime=runsc --network none "$image" true
 else
-  echo "| gVisor (runsc) | not installed | | |"
+  echo "| gVisor (runsc) | not installed, or did not start | | |"
 fi
 if command -v msb > /dev/null; then
   measure "Microsandbox, \`msb run\`" msb run alpine -- true
