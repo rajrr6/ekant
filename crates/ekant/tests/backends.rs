@@ -28,7 +28,10 @@ fn sh(script: &str) -> ExecRequest {
 /// The same checks for every backend.
 async fn scenario(backend: Arc<dyn Backend>) {
     backend.cleanup_stale().await;
-    let manager = Manager::new(backend, Limits::default());
+    let manager = Manager::new(backend.clone(), Limits::default());
+    let started = Instant::now();
+    backend.warm_up(&manager.default_spec()).await;
+    eprintln!("{} warm-up took {:?}", backend.kind(), started.elapsed());
 
     let started = Instant::now();
     let info = manager
@@ -99,21 +102,85 @@ async fn scenario(backend: Arc<dyn Backend>) {
 
     manager.destroy(&id).await.unwrap();
     assert!(manager.exec(&id, sh("true"), None).await.is_err());
+
+    // Default size: on Firecracker these come from the snapshot template.
+    let t = Instant::now();
+    let a = manager
+        .create(CreateOptions::default())
+        .await
+        .expect("create default a")
+        .id;
+    eprintln!("default-size sandbox ready in {:?}", t.elapsed());
+    let t = Instant::now();
+    let b = manager
+        .create(CreateOptions::default())
+        .await
+        .expect("create default b")
+        .id;
+    eprintln!("second default-size sandbox ready in {:?}", t.elapsed());
+    // Each has its own disk: a file written in one is not in the other.
+    manager
+        .write_file(&a, "/root/only-in-a".into(), b"a".to_vec(), None)
+        .await
+        .unwrap();
+    assert!(manager.read_file(&b, "/root/only-in-a".into()).await.is_err());
+    let r = manager.exec(&b, sh("echo $((6 * 7))"), None).await.unwrap();
+    assert_eq!(r.stdout, b"42\n");
+    manager.destroy(&a).await.unwrap();
+    manager.destroy(&b).await.unwrap();
+
+    // Warm pool: a started sandbox waits and is handed out at once.
+    let pooled = Manager::new(
+        backend.clone(),
+        Limits {
+            warm_pool: 1,
+            ..Limits::default()
+        },
+    );
+    let filler = pooled.spawn_pool_filler();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while pooled.pool_len().await == 0 {
+        assert!(Instant::now() < deadline, "warm pool did not fill");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let t = Instant::now();
+    let id = pooled.create(CreateOptions::default()).await.unwrap().id;
+    eprintln!("sandbox handed out from the warm pool in {:?}", t.elapsed());
+    assert_eq!(
+        pooled.exec(&id, sh("echo pooled"), None).await.unwrap().stdout,
+        b"pooled\n"
+    );
+    filler.abort();
+    pooled.destroy_all().await;
 }
 
-#[tokio::test]
-async fn docker_backend() {
+fn docker_backend_with(socket_dir: Option<PathBuf>) -> Option<DockerBackend> {
     let (Some(_), Some(agent)) = (env("EKANT_TEST_DOCKER"), env("EKANT_AGENT_PATH")) else {
         eprintln!("skipped: set EKANT_TEST_DOCKER=1 and EKANT_AGENT_PATH");
-        return;
+        return None;
     };
-    let backend = DockerBackend::new(DockerConfig {
+    Some(DockerBackend::new(DockerConfig {
         docker_bin: env("EKANT_DOCKER_BIN").unwrap_or_else(|| "docker".into()),
         agent_path: PathBuf::from(agent),
         default_image: env("EKANT_DEFAULT_IMAGE").unwrap_or_else(|| "alpine:3.20".into()),
         pids_limit: 512,
-    });
-    scenario(Arc::new(backend)).await;
+        socket_dir,
+    }))
+}
+
+#[tokio::test]
+async fn docker_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    if let Some(backend) = docker_backend_with(Some(dir.path().to_path_buf())) {
+        scenario(Arc::new(backend)).await;
+    }
+}
+
+#[tokio::test]
+async fn docker_backend_exec_only() {
+    if let Some(backend) = docker_backend_with(None) {
+        scenario(Arc::new(backend)).await;
+    }
 }
 
 #[tokio::test]
@@ -131,6 +198,7 @@ async fn firecracker_backend() {
         rootfs: env("EKANT_ROOTFS").expect("EKANT_ROOTFS").into(),
         work_dir: work_dir.path().to_path_buf(),
         boot_timeout: Duration::from_secs(30),
+        snapshots: true,
     });
     scenario(Arc::new(backend)).await;
 }

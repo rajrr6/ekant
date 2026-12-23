@@ -4,16 +4,18 @@
 //! Containers share the host kernel, so this backend is for development and
 //! for machines without KVM. Use Firecracker for code you do not trust.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ekant_proto::{Request, Response};
 use tokio::io::AsyncWriteExt;
+use tokio::net::UnixStream;
 use tokio::process::Command;
 
-use super::{Backend, BackendError, SandboxSpec, check_id, read_response};
+use super::{Backend, BackendError, SandboxSpec, check_id, exchange, read_response};
 
 /// Label put on every container Ekant creates, so leftovers can be found.
 pub const LABEL: &str = "dev.ekant.sandbox";
@@ -30,7 +32,16 @@ pub struct DockerConfig {
     pub default_image: String,
     /// Upper bound on processes inside one container.
     pub pids_limit: u32,
+    /// Absolute directory for per-sandbox folders. When set, each folder is
+    /// mounted into its container and the agent answers on a Unix socket
+    /// there, which is about a hundred times faster than `docker exec`.
+    /// Needs a Docker engine on the same Linux host; leave unset for Docker
+    /// Desktop, and every call goes through `docker exec`.
+    pub socket_dir: Option<PathBuf>,
 }
+
+/// Socket path inside the container, in the mounted folder.
+const SOCKET_IN_CONTAINER: &str = "/run/ekant/agent.sock";
 
 pub struct DockerBackend {
     config: DockerConfig,
@@ -45,100 +56,11 @@ impl DockerBackend {
         format!("ekant-{id}")
     }
 
-    async fn docker(&self, args: &[&str]) -> Result<String, String> {
-        let out = Command::new(&self.config.docker_bin)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .await
-            .map_err(|e| format!("could not run {}: {e}", self.config.docker_bin))?;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-        }
-    }
-}
-
-#[async_trait]
-impl Backend for DockerBackend {
-    fn kind(&self) -> &'static str {
-        "docker"
+    fn sandbox_dir(&self, id: &str) -> Option<PathBuf> {
+        self.config.socket_dir.as_ref().map(|d| d.join(id))
     }
 
-    async fn cleanup_stale(&self) {
-        let filter = format!("label={LABEL}");
-        match self.docker(&["ps", "-aq", "--filter", &filter]).await {
-            Ok(ids) => {
-                for cid in ids.split_whitespace() {
-                    tracing::info!(container = cid, "removing a sandbox left from an earlier run");
-                    let _ = self.docker(&["rm", "-f", cid]).await;
-                }
-            }
-            Err(e) => tracing::warn!("could not list old sandboxes: {e}"),
-        }
-    }
-
-    async fn create(&self, id: &str, spec: &SandboxSpec) -> Result<(), BackendError> {
-        check_id(id)?;
-        let name = Self::name(id);
-        let image = spec.image.as_deref().unwrap_or(&self.config.default_image);
-        let label = format!("{LABEL}={id}");
-        let memory = format!("{}m", spec.memory_mb);
-        let cpus = spec.cpus.to_string();
-        let pids = self.config.pids_limit.to_string();
-        let create = [
-            "create",
-            "--name",
-            &name,
-            "--label",
-            &label,
-            "--hostname",
-            "ekant",
-            "--network",
-            "none",
-            "--memory",
-            &memory,
-            "--memory-swap",
-            &memory,
-            "--cpus",
-            &cpus,
-            "--pids-limit",
-            &pids,
-            "--security-opt",
-            "no-new-privileges",
-            "--entrypoint",
-            AGENT_IN_CONTAINER,
-            image,
-            "init",
-        ];
-        self.docker(&create).await.map_err(BackendError::Start)?;
-        let agent = self.config.agent_path.to_string_lossy().into_owned();
-        let target = format!("{name}:{AGENT_IN_CONTAINER}");
-        let started = async {
-            self.docker(&["cp", &agent, &target]).await?;
-            self.docker(&["start", &name]).await
-        }
-        .await;
-        if let Err(e) = started {
-            let _ = self.docker(&["rm", "-f", &name]).await;
-            return Err(BackendError::Start(e));
-        }
-        match self.call(id, &Request::Ping, Duration::from_secs(15)).await {
-            Ok(Response::Pong { .. }) => Ok(()),
-            Ok(other) => {
-                let _ = self.docker(&["rm", "-f", &name]).await;
-                Err(BackendError::Start(format!("unexpected answer from agent: {other:?}")))
-            }
-            Err(e) => {
-                let _ = self.docker(&["rm", "-f", &name]).await;
-                Err(BackendError::Start(e.to_string()))
-            }
-        }
-    }
-
-    async fn call(&self, id: &str, req: &Request, timeout: Duration) -> Result<Response, BackendError> {
-        check_id(id)?;
+    async fn exec_call(&self, id: &str, req: &Request, timeout: Duration) -> Result<Response, BackendError> {
         let name = Self::name(id);
         let mut child = Command::new(&self.config.docker_bin)
             .args(["exec", "-i", &name, AGENT_IN_CONTAINER, "stdio"])
@@ -178,12 +100,174 @@ impl Backend for DockerBackend {
         result
     }
 
+    async fn docker(&self, args: &[&str]) -> Result<String, String> {
+        let out = Command::new(&self.config.docker_bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .map_err(|e| format!("could not run {}: {e}", self.config.docker_bin))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    }
+}
+
+#[async_trait]
+impl Backend for DockerBackend {
+    fn kind(&self) -> &'static str {
+        "docker"
+    }
+
+    async fn cleanup_stale(&self) {
+        let filter = format!("label={LABEL}");
+        match self.docker(&["ps", "-aq", "--filter", &filter]).await {
+            Ok(ids) => {
+                for cid in ids.split_whitespace() {
+                    tracing::info!(container = cid, "removing a sandbox left from an earlier run");
+                    let _ = self.docker(&["rm", "-f", cid]).await;
+                }
+            }
+            Err(e) => tracing::warn!("could not list old sandboxes: {e}"),
+        }
+        if let Some(dir) = &self.config.socket_dir
+            && let Ok(mut entries) = tokio::fs::read_dir(dir).await
+        {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                if entry.file_name().to_string_lossy().starts_with("sb_") {
+                    let _ = tokio::fs::remove_dir_all(entry.path()).await;
+                }
+            }
+        }
+    }
+
+    async fn warm_up(&self, default: &SandboxSpec) {
+        let image = default.image.as_deref().unwrap_or(&self.config.default_image);
+        if self.docker(&["image", "inspect", image]).await.is_err() {
+            tracing::info!(image, "pulling the default image");
+            if let Err(e) = self.docker(&["pull", image]).await {
+                tracing::warn!(image, "could not pull the default image: {e}");
+            }
+        }
+    }
+
+    async fn create(&self, id: &str, spec: &SandboxSpec) -> Result<(), BackendError> {
+        check_id(id)?;
+        let name = Self::name(id);
+        let image = spec.image.as_deref().unwrap_or(&self.config.default_image);
+        let label = format!("{LABEL}={id}");
+        let memory = format!("{}m", spec.memory_mb);
+        let cpus = spec.cpus.to_string();
+        let pids = self.config.pids_limit.to_string();
+        let mut create: Vec<String> = [
+            "create",
+            "--name",
+            &name,
+            "--label",
+            &label,
+            "--hostname",
+            "ekant",
+            "--network",
+            "none",
+            "--memory",
+            &memory,
+            "--memory-swap",
+            &memory,
+            "--cpus",
+            &cpus,
+            "--pids-limit",
+            &pids,
+            "--security-opt",
+            "no-new-privileges",
+            "--entrypoint",
+            AGENT_IN_CONTAINER,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let dir = self.sandbox_dir(id);
+        if let Some(dir) = &dir {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+            tokio::fs::create_dir_all(dir)
+                .await
+                .map_err(|e| BackendError::Start(format!("{}: {e}", dir.display())))?;
+            tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .await
+                .map_err(|e| BackendError::Start(e.to_string()))?;
+            create.push("--volume".into());
+            create.push(format!("{}:/run/ekant", dir.display()));
+        }
+        create.push(image.to_string());
+        create.push("init".into());
+        if dir.is_some() {
+            create.push("--listen".into());
+            create.push(SOCKET_IN_CONTAINER.into());
+        }
+        let create: Vec<&str> = create.iter().map(String::as_str).collect();
+        if let Err(e) = self.docker(&create).await {
+            let _ = self.destroy(id).await;
+            return Err(BackendError::Start(e));
+        }
+        let agent = self.config.agent_path.to_string_lossy().into_owned();
+        let target = format!("{name}:{AGENT_IN_CONTAINER}");
+        let started = async {
+            self.docker(&["cp", &agent, &target]).await?;
+            self.docker(&["start", &name]).await
+        }
+        .await;
+        if let Err(e) = started {
+            let _ = self.destroy(id).await;
+            return Err(BackendError::Start(e));
+        }
+        // The agent's socket appears a moment after the container starts.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match self.call(id, &Request::Ping, Duration::from_secs(5)).await {
+                Ok(Response::Pong { .. }) => return Ok(()),
+                Ok(other) => {
+                    let _ = self.destroy(id).await;
+                    return Err(BackendError::Start(format!("unexpected answer from agent: {other:?}")));
+                }
+                Err(e) if Instant::now() >= deadline => {
+                    let _ = self.destroy(id).await;
+                    return Err(BackendError::Start(e.to_string()));
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    }
+
+    async fn call(&self, id: &str, req: &Request, timeout: Duration) -> Result<Response, BackendError> {
+        check_id(id)?;
+        match self.sandbox_dir(id) {
+            Some(dir) => {
+                let sock = dir.join("agent.sock");
+                let work = async {
+                    let stream = UnixStream::connect(&sock)
+                        .await
+                        .map_err(|e| BackendError::Transport(format!("{}: {e}", sock.display())))?;
+                    exchange(stream, req).await
+                };
+                tokio::time::timeout(timeout, work)
+                    .await
+                    .map_err(|_| BackendError::Timeout)?
+            }
+            None => self.exec_call(id, req, timeout).await,
+        }
+    }
+
     async fn destroy(&self, id: &str) -> Result<(), BackendError> {
         check_id(id)?;
-        match self.docker(&["rm", "-f", &Self::name(id)]).await {
+        let removed = match self.docker(&["rm", "-f", &Self::name(id)]).await {
             Ok(_) => Ok(()),
             Err(e) if e.contains("No such container") => Ok(()),
             Err(e) => Err(BackendError::Transport(e)),
+        };
+        if let Some(dir) = self.sandbox_dir(id) {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
         }
+        removed
     }
 }

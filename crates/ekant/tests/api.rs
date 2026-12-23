@@ -23,6 +23,7 @@ const KEY: &str = "test-key-0123456789";
 struct InProcess {
     live: Mutex<HashSet<String>>,
     destroyed: Mutex<Vec<String>>,
+    created: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -35,7 +36,10 @@ impl Backend for InProcess {
         if spec.image.as_deref() == Some("broken") {
             return Err(BackendError::Start("image broken does not exist".into()));
         }
-        self.live.lock().unwrap().insert(id.to_string());
+        if !self.live.lock().unwrap().insert(id.to_string()) {
+            return Err(BackendError::Start(format!("{id} already exists")));
+        }
+        self.created.lock().unwrap().push(id.to_string());
         Ok(())
     }
 
@@ -334,4 +338,51 @@ async fn json_without_content_type_is_accepted() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body["stdout"], "plain-curl\n");
+}
+
+#[tokio::test]
+async fn warm_pool_hands_out_started_sandboxes() {
+    let (app, manager, backend) = setup(Limits {
+        warm_pool: 2,
+        ..Limits::default()
+    });
+    let filler = manager.spawn_pool_filler();
+    for _ in 0..100 {
+        if manager.pool_len().await == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(manager.pool_len().await, 2);
+    let prestarted = backend.created.lock().unwrap().clone();
+
+    // A default-size request gets a sandbox that was already started,
+    // without starting another one on the request path.
+    let id = new_sandbox(&app).await;
+    assert!(prestarted.contains(&id), "{id} was not from the pool");
+    assert_eq!(backend.created.lock().unwrap().iter().filter(|c| **c == id).count(), 1);
+    let (status, body) = send(
+        &app,
+        "POST",
+        &format!("/v1/sandboxes/{id}/exec"),
+        Some(json!({"cmd": "echo hi"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["stdout"], "hi\n");
+
+    // A different size is started on demand.
+    let (status, body) = send(&app, "POST", "/v1/sandboxes", Some(json!({"cpus": 2}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(!prestarted.contains(&body["id"].as_str().unwrap().to_string()));
+
+    // The pool is topped up again.
+    for _ in 0..100 {
+        if manager.pool_len().await == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(manager.pool_len().await, 2);
+    filler.abort();
 }

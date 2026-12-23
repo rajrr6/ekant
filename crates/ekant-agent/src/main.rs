@@ -1,8 +1,10 @@
 //! `ekant-agent` runs inside every sandbox.
 //!
 //! Modes:
-//! - `ekant-agent init`: PID 1 in a Docker sandbox. Reaps orphaned
-//!   processes and otherwise sleeps.
+//! - `ekant-agent init [--listen PATH]`: PID 1 in a Docker sandbox. Reaps
+//!   orphaned processes; with `--listen`, also serves requests on a Unix
+//!   socket from a child process.
+//! - `ekant-agent unix PATH`: serves requests on a Unix socket.
 //! - `ekant-agent stdio`: serves one request on stdin and stdout. The Docker
 //!   backend runs it with `docker exec` for each call.
 //! - `ekant-agent vsock [port]`: serves requests on a vsock port.
@@ -24,10 +26,30 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let mode = args.get(1).map(String::as_str);
     let result = match mode {
-        Some("init") => {
-            reap_forever(None);
-            Ok(())
-        }
+        Some("init") => match (args.get(2).map(String::as_str), args.get(3)) {
+            // Serve on a Unix socket from a child process, and reap the rest.
+            (Some("--listen"), Some(path)) => {
+                let me = env::current_exe().unwrap_or_else(|_| "/.ekant-agent".into());
+                let path = path.clone();
+                let start =
+                    move || -> io::Result<u32> { Command::new(&me).arg("unix").arg(&path).spawn().map(|c| c.id()) };
+                match start() {
+                    Ok(first) => {
+                        reap_forever(Some((first, Box::new(start))));
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            _ => {
+                reap_forever(None);
+                Ok(())
+            }
+        },
+        Some("unix") => match args.get(2) {
+            Some(path) => serve_unix(path),
+            None => Err(io::Error::other("usage: ekant-agent unix PATH")),
+        },
         Some("stdio") => ekant_agent::serve_one(io::stdin().lock(), io::stdout().lock()),
         Some("vsock") => {
             let port = args.get(2).and_then(|p| p.parse().ok()).unwrap_or(AGENT_VSOCK_PORT);
@@ -41,7 +63,7 @@ fn main() -> ExitCode {
         // PID 1 also means "boot a microVM".
         _ if std::process::id() == 1 => vm_init(),
         _ => {
-            eprintln!("usage: ekant-agent init | stdio | vsock [port] | version");
+            eprintln!("usage: ekant-agent init [--listen PATH] | stdio | unix PATH | vsock [port] | version");
             return ExitCode::from(2);
         }
     };
@@ -127,6 +149,38 @@ fn mount(source: &str, target: &str, fstype: &str, flags: libc::c_ulong, data: &
     if rc != 0 {
         eprintln!("ekant-agent: mount {target}: {}", io::Error::last_os_error());
     }
+}
+
+fn serve_unix(path: &str) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path)?;
+    // The host side may run as another user; the directory holding the
+    // socket is what guards it.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+    for conn in listener.incoming() {
+        let stream = match conn {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("ekant-agent: accept: {e}");
+                continue;
+            }
+        };
+        thread::spawn(move || {
+            let writer = match stream.try_clone() {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("ekant-agent: {e}");
+                    return;
+                }
+            };
+            if let Err(e) = ekant_agent::serve_one(stream, writer) {
+                eprintln!("ekant-agent: connection: {e}");
+            }
+        });
+    }
+    Ok(())
 }
 
 fn serve_vsock(port: u32) -> io::Result<()> {
