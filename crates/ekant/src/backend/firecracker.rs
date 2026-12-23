@@ -366,9 +366,11 @@ async fn call_dir(dir: &Path, req: &Request, timeout: Duration) -> Result<Respon
         .map_err(|_| BackendError::Timeout)?
 }
 
+/// Waits until something accepts connections on `path`. The socket file
+/// can appear a moment before Firecracker listens on it.
 async fn wait_for_socket(path: &Path, limit: Duration) -> Result<(), BackendError> {
     let deadline = Instant::now() + limit;
-    while !path.exists() {
+    while UnixStream::connect(path).await.is_err() {
         if Instant::now() >= deadline {
             return Err(BackendError::Start(format!("{} did not appear", path.display())));
         }
