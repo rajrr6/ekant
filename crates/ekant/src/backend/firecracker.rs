@@ -80,7 +80,14 @@ pub struct FirecrackerBackend {
 
 impl FirecrackerBackend {
     pub fn new(config: FirecrackerConfig) -> Self {
-        let jail = config.jailer.clone().map(|j| Jail::new(j, &config.firecracker_bin));
+        // Jails get their in-memory fork folders under the same /dev/shm folder.
+        let jail = config.jailer.clone().map(|j| {
+            Jail::new(
+                j,
+                &config.firecracker_bin,
+                fork_root_for(&config.work_dir).map(|r| r.join("out")),
+            )
+        });
         Self {
             jail,
             kernel_copy: OnceCell::new(),
@@ -167,14 +174,7 @@ impl FirecrackerBackend {
     /// of the time a disk takes, and the copies then map it straight from
     /// memory.
     fn fork_root(&self) -> Option<PathBuf> {
-        use std::hash::{Hash, Hasher};
-        let shm = Path::new("/dev/shm");
-        if !shm.is_dir() {
-            return None;
-        }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.config.work_dir.hash(&mut h);
-        Some(shm.join(format!("ekant-{:016x}", h.finish())))
+        fork_root_for(&self.config.work_dir)
     }
 
     /// Picks the fork snapshot's folder: memory if it can hold the VM's
@@ -290,7 +290,10 @@ impl FirecrackerBackend {
         for (from, name) in links {
             link_or_copy(from, &root.join(name)).await.map_err(fail)?;
         }
-        j.give(&root.join("rootfs.ext4"), uid).map_err(fail)
+        j.give(&root.join("rootfs.ext4"), uid).map_err(fail)?;
+        // Where this VM writes a fork's snapshot, in memory.
+        j.mount_out(id, uid);
+        Ok(())
     }
 
     /// Creates the sandbox directory with its own copy of `rootfs`.
@@ -331,8 +334,16 @@ impl FirecrackerBackend {
         tokio::fs::write(dir.join("config.json"), b"{}")
             .await
             .map_err(|e| BackendError::Start(e.to_string()))?;
-        // A jailed VM reads the snapshot through links in its own folder.
+        // A jailed VM reads the snapshot through links in its own folder, or,
+        // for a fork's snapshot in memory, through a read-only mount.
+        let in_memory = self.jail.is_some() && self.fork_root().is_some_and(|r| template.dir.starts_with(r));
         let (state, mem) = match &self.jail {
+            Some(j) if in_memory => {
+                self.fill_jail(id, &[]).await?;
+                j.mount_snap(id, &template.dir)
+                    .map_err(|e| BackendError::Start(format!("could not mount the fork's snapshot: {e}")))?;
+                (PathBuf::from("snap/snapshot.state"), PathBuf::from("snap/snapshot.mem"))
+            }
             Some(_) => {
                 let state = template.dir.join("snapshot.state");
                 let mem = template.dir.join("snapshot.mem");
@@ -352,9 +363,12 @@ impl FirecrackerBackend {
             "mem_backend": { "backend_type": "File", "backend_path": mem },
             "resume_vm": true,
         });
-        api_call(&api, "PUT", "/snapshot/load", &body)
-            .await
-            .map_err(|e| BackendError::Start(format!("snapshot restore failed: {e}")))?;
+        let loaded = api_call(&api, "PUT", "/snapshot/load", &body).await;
+        // The memory is mapped now, so the mount is no longer needed.
+        if in_memory && let Some(j) = &self.jail {
+            j.unmount_snap(id);
+        }
+        loaded.map_err(|e| BackendError::Start(format!("snapshot restore failed: {e}")))?;
         Ok(child)
     }
 
@@ -438,7 +452,7 @@ impl FirecrackerBackend {
             let _ = tokio::fs::remove_dir_all(target).await;
         }
         tokio::fs::create_dir_all(target).await.map_err(fail)?;
-        private_dir(target).map_err(fail)?;
+        j.share_dir(target).map_err(fail)?;
         for (from, to) in [
             (format!("{stem}.state"), "snapshot.state"),
             (format!("{stem}.mem"), "snapshot.mem"),
@@ -472,6 +486,18 @@ impl FirecrackerBackend {
             .insert(id.to_string(), (spec.cpus, spec.memory_mb));
         ready
     }
+}
+
+/// The in-memory folder for fork snapshots of the server using `work_dir`.
+fn fork_root_for(work_dir: &Path) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let shm = Path::new("/dev/shm");
+    if !shm.is_dir() {
+        return None;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    work_dir.hash(&mut h);
+    Some(shm.join(format!("ekant-{:016x}", h.finish())))
 }
 
 /// Makes `dir` readable by its owner only.
@@ -723,9 +749,10 @@ impl Backend for FirecrackerBackend {
             .await
             .get(id)
             .ok_or_else(|| BackendError::Transport(format!("no VM for {id}")))?;
-        // A jailed VM cannot see /dev/shm, so its forks stay on disk.
+        // A jailed VM writes to memory through its `out` folder, if it has one.
+        let can_use_memory = self.jail.as_ref().is_none_or(|j| j.has_out(id));
         let target = match self.fork_root() {
-            Some(root) if self.jail.is_none() && name.starts_with(FORK_PREFIX) && self.fork_has_room(memory_mb) => {
+            Some(root) if can_use_memory && name.starts_with(FORK_PREFIX) && self.fork_has_room(memory_mb) => {
                 root.join(name)
             }
             _ => self.config.work_dir.join(SAVED_DIR).join(name),
@@ -746,10 +773,17 @@ impl Backend for FirecrackerBackend {
         let saved = async {
             // A jailed VM writes inside its own folder; the files then move out.
             let stem = format!("save-{name}");
+            let in_memory = self.fork_root().is_some_and(|r| target.starts_with(r));
+            // Where the jailed VM's files land on the host: its `out` folder
+            // for memory, its jail otherwise.
+            let (written_to, inside) = match &self.jail {
+                Some(j) if in_memory => (j.out_dir(id).unwrap_or_default(), "out/"),
+                _ => (self.dir(id), ""),
+            };
             let (state, mem) = match &self.jail {
                 Some(_) => (
-                    PathBuf::from(format!("{stem}.state")),
-                    PathBuf::from(format!("{stem}.mem")),
+                    PathBuf::from(format!("{inside}{stem}.state")),
+                    PathBuf::from(format!("{inside}{stem}.mem")),
                 ),
                 None => (target.join("snapshot.state"), target.join("snapshot.mem")),
             };
@@ -766,10 +800,10 @@ impl Backend for FirecrackerBackend {
             .await
             .map_err(|e| BackendError::Transport(format!("snapshot failed: {e}")))?;
             if let Some(j) = &self.jail {
-                let r = self.export_snapshot(j, &self.dir(id), &stem, &target).await;
+                let r = self.export_snapshot(j, &written_to, &stem, &target).await;
                 if r.is_err() {
-                    for f in [&state, &mem] {
-                        let _ = tokio::fs::remove_file(self.dir(id).join(f)).await;
+                    for ext in ["state", "mem"] {
+                        let _ = tokio::fs::remove_file(written_to.join(format!("{stem}.{ext}"))).await;
                     }
                 }
                 r?;

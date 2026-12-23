@@ -79,20 +79,20 @@ own clouds, so a fair comparison needs the same machine.
 
 ### Firecracker under the jailer
 
-From a later CI run (pull request #10, December 23, 2026), with and without
+From a later CI run (pull request #11, December 23, 2026), with and without
 `--jailer` on the same runner, one after the other:
 
 | Measure (p50) | Direct | Under the jailer |
 |---|---|---|
-| Start a sandbox (until its agent answers) | 42.8 ms | 54.3 ms |
-| Start, run `true`, remove (end to end) | 85.5 ms | 96.1 ms |
-| Command round trip (`true`) | 1.31 ms | 1.31 ms |
-| Fork a running sandbox into 10 (all answering) | 434 ms | 1,333 ms |
-| Sandboxes started at once, per second | 57 | 52 |
+| Start a sandbox (until its agent answers) | 42.2 ms | 51.5 ms |
+| Start, run `true`, remove (end to end) | 78.6 ms | 90.0 ms |
+| Fork a running sandbox into 10 (all answering) | 376 ms | 402 ms |
+| Sandboxes started at once, per second | 68 | 57 |
 
-The jailer adds about 11 ms to a start. Forks are slower because a jailed
-VM cannot see `/dev/shm`, so its fork snapshots go to disk
-([JAILER.md](JAILER.md)).
+The jailer adds about 10 ms to a start. Jailed forks write their snapshot
+to memory through a private folder in each jail, so they are nearly as fast
+as direct ones (1,333 ms before that change, in pull request #10;
+[JAILER.md](JAILER.md)).
 
 ## Run it yourself
 

@@ -54,15 +54,18 @@ so no VM can change a snapshot another VM reads.
 
 ## What changes
 
-- **Forks write to disk.** Without the jailer, a fork's snapshot goes to
-  `/dev/shm`, in memory. A jailed VM cannot see `/dev/shm`, so its forks are
-  written under the work dir, and forking takes longer. Putting the work
-  dir on a memory filesystem (`tmpfs`) brings the speed back, at the cost
-  of keeping disk copies in memory too.
+- **Forks still work in memory.** A jail cannot see `/dev/shm`, so each
+  jail gets its own private folder there, mounted at `out` inside it. A VM
+  being forked writes its snapshot to `out`; Ekant then moves the files to
+  a folder of their own and hands them to root. Each copy mounts that
+  folder read-only at `snap` just while it loads, then the mount goes. No
+  jail can see another VM's `out` folder, and Ekant undoes every mount in
+  a jail before deleting it. Where mounting fails (for example inside a
+  container without the right to mount), forks fall back to disk.
 - **Starts cost a little more**: the jailer copies the Firecracker binary
   into each jail and sets up the namespace and cgroup. In CI that was about
-  11 ms more per start (96 ms against 86 ms to start, run and remove), and
-  a fork into 10 took 1.3 s against 0.43 s.
+  10 ms more per start (90 ms against 79 ms to start, run and remove), and
+  a fork into 10 took 402 ms against 376 ms.
 
 The CI benchmark runs with and without the jailer on every change; see
 [BENCHMARKS.md](BENCHMARKS.md).

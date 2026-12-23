@@ -11,8 +11,20 @@
 //! templates) belong to root and a shared group, read-only, and are hard
 //! linked into each jail. Writable files (the disk copy) belong to the VM's
 //! own user.
+//!
+//! Forks stay fast by working in memory (`/dev/shm`), which a jail cannot
+//! see. So each jail gets two folders bind mounted in from there:
+//!
+//! - `out`, the VM's own private folder, writable by it only, where it
+//!   writes a fork's snapshot. Ekant then moves the files to a folder of
+//!   their own and hands them to root.
+//! - `snap`, read-only, mounted only while a fork copy loads its snapshot.
+//!
+//! No jail ever sees another VM's `out` folder. Mounts are always undone
+//! before a jail's folder is deleted, so a delete never reaches through a
+//! mount into the shared memory folder.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -51,6 +63,10 @@ pub struct Jail {
     /// File name of the Firecracker binary; the jailer names a folder after it.
     exec_name: String,
     uids: Mutex<Uids>,
+    /// In-memory folder holding each VM's `out` folder; `None` without `/dev/shm`.
+    out_root: Option<PathBuf>,
+    /// VMs whose jail has its `out` folder mounted.
+    outs: Mutex<HashSet<String>>,
 }
 
 #[derive(Default)]
@@ -60,7 +76,7 @@ struct Uids {
 }
 
 impl Jail {
-    pub fn new(config: JailerConfig, firecracker_bin: &Path) -> Self {
+    pub fn new(config: JailerConfig, firecracker_bin: &Path, out_root: Option<PathBuf>) -> Self {
         let exec_name = firecracker_bin
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -69,7 +85,53 @@ impl Jail {
             config,
             exec_name,
             uids: Mutex::new(Uids::default()),
+            out_root,
+            outs: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// The host folder that is VM `id`'s `out` folder.
+    pub fn out_dir(&self, id: &str) -> Option<PathBuf> {
+        self.out_root.as_ref().map(|r| r.join(Self::jail_id(id)))
+    }
+
+    /// Whether VM `id` can write a fork's snapshot to memory.
+    pub fn has_out(&self, id: &str) -> bool {
+        self.outs.lock().expect("outs lock").contains(id)
+    }
+
+    /// Mounts VM `id`'s private in-memory folder at `out` in its jail.
+    /// Call before the jailer starts. Failing leaves forks on disk.
+    pub fn mount_out(&self, id: &str, uid: u32) {
+        let Some(out) = self.out_dir(id) else {
+            return;
+        };
+        let result = (|| {
+            let _ = std::fs::remove_dir_all(&out);
+            std::fs::create_dir_all(&out)?;
+            std::os::unix::fs::chown(&out, Some(uid), Some(self.config.gid))?;
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o700))?;
+            let at = self.root(id).join("out");
+            std::fs::create_dir_all(&at)?;
+            bind_mount(&out, &at, false)
+        })();
+        match result {
+            Ok(()) => {
+                self.outs.lock().expect("outs lock").insert(id.to_string());
+            }
+            Err(e) => tracing::debug!(id, "no in-memory fork folder for this jail, forks go to disk: {e}"),
+        }
+    }
+
+    /// Mounts snapshot folder `dir` read-only at `snap` in VM `id`'s jail.
+    pub fn mount_snap(&self, id: &str, dir: &Path) -> std::io::Result<()> {
+        let at = self.root(id).join("snap");
+        std::fs::create_dir_all(&at)?;
+        bind_mount(dir, &at, true)
+    }
+
+    pub fn unmount_snap(&self, id: &str) {
+        unmount(&self.root(id).join("snap"));
     }
 
     /// The jailer's id for a sandbox: short and made of letters, digits and
@@ -169,6 +231,9 @@ impl Jail {
 
     /// Makes the jail's root folder, empty, ready for the VM's files.
     pub fn fresh_root(&self, id: &str) -> std::io::Result<PathBuf> {
+        if !unmount_under(&self.jail_dir(id)) {
+            return Err(std::io::Error::other("a mount in the old jail is still busy"));
+        }
         let _ = std::fs::remove_dir_all(self.jail_dir(id));
         let root = self.root(id);
         std::fs::create_dir_all(&root)?;
@@ -183,6 +248,13 @@ impl Jail {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
     }
 
+    /// Makes a folder of shared snapshot files owned by root and readable by
+    /// the VM group only.
+    pub fn share_dir(&self, path: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::chown(path, Some(0), Some(self.config.gid))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o750))
+    }
+
     /// Makes a file that VMs share owned by root and readable by the VM group only.
     pub fn share(&self, path: &Path) -> std::io::Result<()> {
         std::os::unix::fs::chown(path, Some(0), Some(self.config.gid))?;
@@ -191,7 +263,17 @@ impl Jail {
 
     /// Removes the jail and its cgroup after the VM has exited.
     pub async fn remove(&self, id: &str) {
-        let _ = tokio::fs::remove_dir_all(self.jail_dir(id)).await;
+        let dir = self.jail_dir(id);
+        if unmount_under(&dir) {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        } else {
+            tracing::warn!(dir = %dir.display(), "a mount in the jail is still busy; leaving its folder");
+        }
+        if self.outs.lock().expect("outs lock").remove(id)
+            && let Some(out) = self.out_dir(id)
+        {
+            let _ = tokio::fs::remove_dir_all(out).await;
+        }
         if self.config.cgroups
             && let Some(base) = cgroup2_mount()
         {
@@ -210,7 +292,13 @@ impl Jail {
 
     /// Removes jails and empty cgroups left by an earlier run.
     pub async fn remove_stale(&self) {
-        let _ = tokio::fs::remove_dir_all(self.config.chroot_base.join(&self.exec_name)).await;
+        let jails = self.config.chroot_base.join(&self.exec_name);
+        if unmount_under(&jails) {
+            let _ = tokio::fs::remove_dir_all(&jails).await;
+        }
+        if let Some(out) = &self.out_root {
+            let _ = tokio::fs::remove_dir_all(out).await;
+        }
         if self.config.cgroups
             && let Some(base) = cgroup2_mount()
             && let Ok(entries) = std::fs::read_dir(base.join(PARENT_CGROUP))
@@ -222,6 +310,80 @@ impl Jail {
             }
         }
     }
+}
+
+/// Bind mounts `from` at `to`, read-only if asked, and not reaching into
+/// other mounts below `from`.
+fn bind_mount(from: &Path, to: &Path, read_only: bool) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(std::io::Error::other);
+    let (src, dst) = (c(from)?, c(to)?);
+    let flags = libc::MS_BIND | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    // SAFETY: mount(2) with valid NUL-terminated paths and no data.
+    if unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), std::ptr::null(), flags, std::ptr::null()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // Bind mounts take their flags only on a remount.
+    let mut remount = flags | libc::MS_REMOUNT;
+    if read_only {
+        remount |= libc::MS_RDONLY;
+    }
+    // SAFETY: as above, remounting the mount just made.
+    if unsafe {
+        libc::mount(
+            std::ptr::null(),
+            dst.as_ptr(),
+            std::ptr::null(),
+            remount,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        let e = std::io::Error::last_os_error();
+        unmount(to);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Detaches the mount at `path`, if there is one.
+fn unmount(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    if let Ok(p) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+        // SAFETY: umount2(2) with a valid path; failure (not mounted) is fine.
+        unsafe { libc::umount2(p.as_ptr(), libc::MNT_DETACH) };
+    }
+}
+
+/// Mount points at or below `dir`, deepest first.
+fn mounts_under(dir: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string("/proc/self/mounts") else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = text
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(1))
+        // /proc/mounts writes a space as \040.
+        .map(|p| PathBuf::from(p.replace("\\040", " ")))
+        .filter(|p| p.starts_with(dir))
+        .collect();
+    found.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    found
+}
+
+/// Undoes every mount at or below `dir`. True when none is left, so the
+/// folder can be deleted without reaching into a mounted folder.
+pub fn unmount_under(dir: &Path) -> bool {
+    for _ in 0..3 {
+        let mounts = mounts_under(dir);
+        if mounts.is_empty() {
+            return true;
+        }
+        for m in mounts {
+            unmount(&m);
+        }
+    }
+    mounts_under(dir).is_empty()
 }
 
 /// Where the unified cgroup hierarchy is mounted.
@@ -270,6 +432,7 @@ mod tests {
                 cgroups: true,
             },
             Path::new("/usr/bin/firecracker"),
+            Some("/dev/shm/ekant-test/out".into()),
         )
     }
 
@@ -292,6 +455,22 @@ mod tests {
         );
         assert!(root.ends_with("root"));
         assert!(j.check_paths().is_ok());
+    }
+
+    #[test]
+    fn out_folders_are_per_vm() {
+        let j = jail(4);
+        let a = j.out_dir("sb_a").unwrap();
+        assert!(a.starts_with("/dev/shm/ekant-test/out"));
+        assert_ne!(a, j.out_dir("sb_b").unwrap());
+        assert!(!j.has_out("sb_a"));
+    }
+
+    #[test]
+    fn nothing_is_mounted_under_a_fresh_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(mounts_under(dir.path()).is_empty());
+        assert!(unmount_under(dir.path()));
     }
 
     #[test]

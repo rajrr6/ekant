@@ -462,6 +462,12 @@ async fn jail_scenario(backend: &FirecrackerBackend) {
             !std::path::Path::new(&format!("/proc/{pid}/root/etc")).exists(),
             "the host's files are out of sight"
         );
+        if std::path::Path::new("/dev/shm").is_dir() {
+            assert!(
+                std::path::Path::new(&format!("/proc/{pid}/root/out")).is_dir(),
+                "the jail has its in-memory fork folder"
+            );
+        }
         let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
         assert!(
             cgroup.contains("/ekant/ekant-"),
@@ -479,5 +485,13 @@ async fn jail_scenario(backend: &FirecrackerBackend) {
         backend.destroy(id).await.unwrap();
         assert!(!dir.exists(), "the jail is removed");
     }
+    let jails = backend.sandbox_dir("sb_jail-a");
+    let jails = jails.parent().and_then(|p| p.parent()).unwrap().to_path_buf();
+    let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap();
+    assert!(
+        !mounts.lines().any(|l| l.contains(&*jails.to_string_lossy())),
+        "no mounts are left under {}",
+        jails.display()
+    );
     eprintln!("jail: VMs ran as users {uids:?}, each in its own root folder and cgroup");
 }
