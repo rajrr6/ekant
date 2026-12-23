@@ -144,20 +144,24 @@ impl Jail {
     /// The jailer command line for `id`; Firecracker's own arguments go after.
     pub fn args(&self, id: &str, firecracker_bin: &Path, uid: u32, cpus: u32, memory_mb: u32) -> Vec<String> {
         let c = &self.config;
-        let mut a = vec![
-            format!("--id={}", Self::jail_id(id)),
-            format!("--exec-file={}", firecracker_bin.display()),
-            format!("--uid={uid}"),
-            format!("--gid={}", c.gid),
-            format!("--chroot-base-dir={}", c.chroot_base.display()),
-            "--cgroup-version=2".into(),
-        ];
+        // The jailer takes each value as its own argument, not `--flag=value`.
+        let mut a: Vec<String> = Vec::new();
+        let mut flag = |name: &str, value: String| {
+            a.push(format!("--{name}"));
+            a.push(value);
+        };
+        flag("id", Self::jail_id(id));
+        flag("exec-file", firecracker_bin.display().to_string());
+        flag("uid", uid.to_string());
+        flag("gid", c.gid.to_string());
+        flag("chroot-base-dir", c.chroot_base.display().to_string());
+        flag("cgroup-version", "2".into());
         if c.cgroups {
             let cpus = u64::from(cpus.max(1));
             let memory = (u64::from(memory_mb.max(128)) + OVERHEAD_MIB) * 1024 * 1024;
-            a.push(format!("--parent-cgroup={PARENT_CGROUP}"));
-            a.push(format!("--cgroup=cpu.max={} 100000", cpus * 100_000));
-            a.push(format!("--cgroup=memory.max={memory}"));
+            flag("parent-cgroup", PARENT_CGROUP.into());
+            flag("cgroup", format!("cpu.max={} 100000", cpus * 100_000));
+            flag("cgroup", format!("memory.max={memory}"));
         }
         a.push("--".into());
         a
@@ -313,12 +317,14 @@ mod tests {
     fn args_set_user_chroot_and_limits() {
         let j = jail(4);
         let a = j.args("sb_1", Path::new("/usr/bin/firecracker"), 900_003, 2, 512);
-        assert!(a.contains(&"--uid=900003".to_string()));
-        assert!(a.contains(&"--gid=900000".to_string()));
-        assert!(a.contains(&"--exec-file=/usr/bin/firecracker".to_string()));
-        assert!(a.contains(&"--cgroup-version=2".to_string()));
-        assert!(a.contains(&"--cgroup=cpu.max=200000 100000".to_string()));
-        assert!(a.contains(&format!("--cgroup=memory.max={}", 640u64 * 1024 * 1024)));
+        let pair = |k: &str, v: &str| a.windows(2).any(|w| w[0] == k && w[1] == v);
+        assert!(pair("--uid", "900003"));
+        assert!(pair("--gid", "900000"));
+        assert!(pair("--exec-file", "/usr/bin/firecracker"));
+        assert!(pair("--cgroup-version", "2"));
+        assert!(pair("--cgroup", "cpu.max=200000 100000"));
+        assert!(pair("--cgroup", &format!("memory.max={}", 640u64 * 1024 * 1024)));
+        assert!(a.iter().all(|s| !s.starts_with("--") || !s.contains('=')));
         assert_eq!(a.last().unwrap(), "--");
         let mut no_cg = jail(4);
         no_cg.config.cgroups = false;
@@ -326,7 +332,7 @@ mod tests {
             !no_cg
                 .args("sb_1", Path::new("/f"), 1, 1, 256)
                 .iter()
-                .any(|s| s.starts_with("--cgroup="))
+                .any(|s| s == "--cgroup")
         );
     }
 }
