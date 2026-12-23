@@ -29,6 +29,33 @@ enum Commands {
     /// Run in front of several `ekant serve` nodes and spread sandboxes
     /// over them, with the same API as one server.
     Coordinator(Box<CoordinatorArgs>),
+    /// Serve Ekant to an AI agent as Model Context Protocol tools on stdio.
+    Mcp(Box<McpArgs>),
+}
+
+#[derive(clap::Args)]
+struct McpArgs {
+    /// The Ekant server or coordinator to use.
+    #[arg(long, env = "EKANT_URL", default_value = "http://127.0.0.1:7070")]
+    url: String,
+
+    #[arg(long, env = "EKANT_API_KEY", hide_env_values = true)]
+    api_key: Option<String>,
+
+    /// Network rules (JSON, as for PUT /v1/sandboxes/{id}/network), secrets
+    /// included, given to every sandbox this server creates. Without it,
+    /// sandboxes have no network.
+    #[arg(long, env = "EKANT_MCP_NETWORK_FILE")]
+    network_file: Option<PathBuf>,
+
+    /// Offer a tool that lets the agent replace allow rules. Secrets always
+    /// come from --network-file only.
+    #[arg(long)]
+    allow_network_changes: bool,
+
+    /// Lifetime of sandboxes the agent creates when it gives none.
+    #[arg(long, default_value_t = 1800)]
+    ttl_secs: u64,
 }
 
 #[derive(clap::Args)]
@@ -212,6 +239,7 @@ async fn main() -> ExitCode {
         Commands::Serve(args) => serve(*args).await,
         Commands::Bench(args) => run_bench(*args).await,
         Commands::Coordinator(args) => coordinator(*args).await,
+        Commands::Mcp(args) => mcp(*args).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -308,6 +336,24 @@ fn api_key(key: Option<String>, no_auth: bool, listen: SocketAddr) -> Result<Opt
         (None, true) => return Err("--no-auth is only allowed on a loopback address".into()),
         (None, false) => return Err("set an API key with --api-key or EKANT_API_KEY".into()),
     })
+}
+
+async fn mcp(args: McpArgs) -> Result<(), String> {
+    let network = match &args.network_file {
+        Some(p) => {
+            let text = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            Some(serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", p.display()))?)
+        }
+        None => None,
+    };
+    let server = ekant::mcp::Mcp::new(ekant::mcp::Options {
+        url: args.url,
+        api_key: args.api_key,
+        network,
+        allow_network_changes: args.allow_network_changes,
+        default_ttl_secs: args.ttl_secs,
+    })?;
+    ekant::mcp::serve_stdio(server).await
 }
 
 async fn coordinator(args: CoordinatorArgs) -> Result<(), String> {

@@ -29,11 +29,37 @@ use subtle::ConstantTimeEq;
 
 use crate::manager::{check_node_name, node_of};
 
-type Https = hyper_rustls::HttpsConnector<HttpConnector>;
+pub(crate) type Https = hyper_rustls::HttpsConnector<HttpConnector>;
 
 /// How long a call to a node may take, beyond a command's own timeout.
 const NODE_TIMEOUT: Duration = Duration::from_secs(60 * 60 + 60);
 const INFO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// An HTTP client for http:// and https:// Ekant servers. HTTPS is checked
+/// against the public web roots plus `extra_roots_pem`.
+pub(crate) fn http_client(extra_roots_pem: Option<&[u8]>) -> Result<Client<Https, Full<Bytes>>, String> {
+    let mut roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    if let Some(pem) = extra_roots_pem {
+        use rustls::pki_types::CertificateDer;
+        use rustls::pki_types::pem::PemObject;
+        for cert in CertificateDer::pem_slice_iter(pem) {
+            roots.add(cert.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        }
+    }
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_or_http()
+        .enable_http1()
+        .build();
+    Ok(Client::builder(TokioExecutor::new()).build(https))
+}
 
 /// What the coordinator last learned about a node.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -105,30 +131,10 @@ impl Cluster {
                 url,
             }));
         }
-        let mut roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        if let Some(pem) = extra_roots_pem {
-            use rustls::pki_types::CertificateDer;
-            use rustls::pki_types::pem::PemObject;
-            for cert in CertificateDer::pem_slice_iter(pem) {
-                roots.add(cert.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-            }
-        }
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(tls)
-            .https_or_http()
-            .enable_http1()
-            .build();
         Ok(Arc::new(Self {
             nodes: list,
             node_key,
-            client: Client::builder(TokioExecutor::new()).build(https),
+            client: http_client(extra_roots_pem)?,
             next: AtomicUsize::new(0),
         }))
     }

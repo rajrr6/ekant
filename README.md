@@ -6,11 +6,12 @@ Linux with KVM, or a Docker container for development. Your agent creates a
 sandbox, runs commands, moves files in and out, and throws it away, all
 through one small HTTP API on your own hardware.
 
-> Status: early. Phases 1 to 6 of the [roadmap](ROADMAP.md) are done: the
+> Status: early. Phases 1 to 7 of the [roadmap](ROADMAP.md) are done: the
 > core sandbox, both backends, the API, snapshot starts, a warm pool, a
 > benchmark, network rules, a [red-team demo](docs/REDTEAM.md), pause, fork
-> and templates, and a coordinator for many machines, with end-to-end tests
-> in CI that boot real microVMs. SDKs come next.
+> and templates, a coordinator for many machines, Python and TypeScript
+> clients and an MCP server, with end-to-end tests in CI that boot real
+> microVMs.
 
 ## Why
 
@@ -38,6 +39,9 @@ you run yourself:
   [docs/FORK.md](docs/FORK.md).
 - **Many machines, no Kubernetes**: `ekant coordinator` spreads sandboxes
   over several servers with the same API. See [docs/CLUSTER.md](docs/CLUSTER.md).
+- **For any agent**: [Python and TypeScript clients](docs/SDKS.md) with no
+  dependencies, and `ekant mcp`, an [MCP server](docs/MCP.md) for agents
+  that use tools.
 - **Small**: the server is one binary, and the agent inside each sandbox is
   a 1 MB static binary.
 

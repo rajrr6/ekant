@@ -3,3 +3,4 @@
 /vmlinux*
 /firecracker
 /.firecracker
+__pycache__/

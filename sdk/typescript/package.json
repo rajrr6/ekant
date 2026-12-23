@@ -1,0 +1,21 @@
+{
+  "name": "ekant",
+  "version": "0.1.0",
+  "description": "TypeScript client for Ekant, self-hosted sandboxes for AI agents",
+  "license": "Apache-2.0",
+  "repository": { "type": "git", "url": "git+https://github.com/rajrr6/ekant.git", "directory": "sdk/typescript" },
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
+  "files": ["dist"],
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "npm run build && node --test test/live.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  }
+}
