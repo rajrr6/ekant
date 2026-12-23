@@ -117,6 +117,7 @@ virtualization, December 2026):
 | Command round trip | 1.2 ms | 0.4 ms (`docker exec`: 59 ms) |
 | Hand out from the warm pool | 0.02 ms | 0.03 ms |
 | Sandboxes started per second, 10 at once | 72 | 22 |
+| Fork a running sandbox into 10 | 345 ms (keeps processes) | 787 ms (files only) |
 
 `ekant bench` prints a Markdown table: time to start a sandbox, its first
 command, a full start-run-remove cycle, a command round trip, a hand-out

@@ -22,6 +22,10 @@ from the same point, or to set a sandbox up once and hand out copies.
   save with its memory mapped copy-on-write, so the copies share memory
   pages until they write to them, and every process keeps running: a
   server started in the original is already running in each fork.
+  The save goes to `/dev/shm` when it has room for the VM's memory, so
+  the original pauses for about 0.2 s and ten forks are all answering in
+  about 0.35 s on a CI runner. Without room it goes to the work dir, which
+  takes seconds.
 - **Docker**: the container's files are saved with `docker commit`, and
   each fork is a new container from them. Running processes are not kept.
 
