@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ekant_proto::{ExecRequest, ExecResult, MAX_FILE_BYTES, Request, Response};
 use serde::Serialize;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant;
 
 use crate::backend::{Backend, BackendError, SandboxSpec};
@@ -28,6 +28,8 @@ pub struct Limits {
     pub max_ttl: Duration,
     pub default_exec_timeout: Duration,
     pub max_exec_timeout: Duration,
+    /// Sandboxes of the default size kept started and ready to hand out.
+    pub warm_pool: usize,
 }
 
 impl Default for Limits {
@@ -42,6 +44,7 @@ impl Default for Limits {
             max_ttl: Duration::from_secs(24 * 60 * 60),
             default_exec_timeout: Duration::from_secs(60),
             max_exec_timeout: Duration::from_secs(60 * 60),
+            warm_pool: 0,
         }
     }
 }
@@ -95,6 +98,9 @@ pub struct Manager {
     backend: Arc<dyn Backend>,
     limits: Limits,
     sandboxes: Mutex<HashMap<String, Entry>>,
+    /// Started sandboxes of the default size, oldest first.
+    pool: Mutex<Vec<String>>,
+    pool_wanted: Notify,
 }
 
 fn unix_now() -> u64 {
@@ -110,7 +116,55 @@ impl Manager {
             backend,
             limits,
             sandboxes: Mutex::new(HashMap::new()),
+            pool: Mutex::new(Vec::new()),
+            pool_wanted: Notify::new(),
         })
+    }
+
+    /// The size used when a request does not ask for one.
+    pub fn default_spec(&self) -> SandboxSpec {
+        SandboxSpec {
+            image: None,
+            cpus: self.limits.default_cpus,
+            memory_mb: self.limits.default_memory_mb,
+        }
+    }
+
+    /// Number of started sandboxes waiting in the warm pool.
+    pub async fn pool_len(&self) -> usize {
+        self.pool.lock().await.len()
+    }
+
+    /// Keeps the warm pool full until the task is dropped.
+    pub fn spawn_pool_filler(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let spec = this.default_spec();
+            loop {
+                while this.pool.lock().await.len() < this.limits.warm_pool {
+                    let id = new_id();
+                    match this.backend.create(&id, &spec).await {
+                        Ok(()) => this.pool.lock().await.push(id),
+                        Err(e) => {
+                            tracing::warn!("could not start a warm sandbox: {e}");
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
+                }
+                this.pool_wanted.notified().await;
+            }
+        })
+    }
+
+    async fn take_from_pool(&self) -> Option<String> {
+        if self.limits.warm_pool == 0 {
+            return None;
+        }
+        let mut pool = self.pool.lock().await;
+        let id = if pool.is_empty() { None } else { Some(pool.remove(0)) };
+        drop(pool);
+        self.pool_wanted.notify_one();
+        id
     }
 
     pub fn backend_kind(&self) -> &'static str {
@@ -150,7 +204,17 @@ impl Manager {
             return Err(ManagerError::Invalid(format!("invalid image name {image:?}")));
         }
 
-        let id = format!("sb_{}", uuid::Uuid::new_v4().simple());
+        let spec = SandboxSpec {
+            image: opts.image.clone(),
+            cpus,
+            memory_mb,
+        };
+        let pooled = if spec == self.default_spec() {
+            self.take_from_pool().await
+        } else {
+            None
+        };
+        let id = pooled.clone().unwrap_or_else(new_id);
         let now = unix_now();
         let info = SandboxInfo {
             id: id.clone(),
@@ -164,23 +228,27 @@ impl Manager {
         {
             let mut map = self.sandboxes.lock().await;
             if map.len() >= l.max_sandboxes {
+                drop(map);
+                if let Some(id) = pooled {
+                    // Put it back for the next request.
+                    self.pool.lock().await.insert(0, id);
+                }
                 return Err(ManagerError::Full(l.max_sandboxes));
             }
             map.insert(
                 id.clone(),
                 Entry {
                     info: info.clone(),
-                    ready: false,
+                    ready: pooled.is_some(),
                     deadline: Instant::now() + ttl,
                 },
             );
         }
+        if pooled.is_some() {
+            tracing::info!(id, "sandbox handed out from the warm pool");
+            return Ok(info);
+        }
 
-        let spec = SandboxSpec {
-            image: opts.image,
-            cpus,
-            memory_mb,
-        };
         match self.backend.create(&id, &spec).await {
             Ok(()) => {
                 if let Some(e) = self.sandboxes.lock().await.get_mut(&id) {
@@ -328,11 +396,16 @@ impl Manager {
 
     /// Removes every sandbox. Used on shutdown.
     pub async fn destroy_all(&self) {
-        let ids: Vec<String> = self.sandboxes.lock().await.drain().map(|(id, _)| id).collect();
+        let mut ids: Vec<String> = self.sandboxes.lock().await.drain().map(|(id, _)| id).collect();
+        ids.append(&mut *self.pool.lock().await);
         for id in ids {
             let _ = self.backend.destroy(&id).await;
         }
     }
+}
+
+fn new_id() -> String {
+    format!("sb_{}", uuid::Uuid::new_v4().simple())
 }
 
 fn check_path(path: &str) -> Result<(), ManagerError> {

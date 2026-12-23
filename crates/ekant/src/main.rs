@@ -7,6 +7,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use ekant::api::{AppState, router};
 use ekant::backend::{Backend, DockerBackend, DockerConfig, FirecrackerBackend, FirecrackerConfig};
+use ekant::bench::{self, BenchOptions};
 use ekant::manager::{Limits, Manager};
 use tracing_subscriber::EnvFilter;
 
@@ -21,12 +22,68 @@ struct Cli {
 enum Commands {
     /// Run the API server.
     Serve(Box<ServeArgs>),
+    /// Measure start and command times for a backend and print a Markdown table.
+    Bench(Box<BenchArgs>),
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum BackendKind {
     Docker,
     Firecracker,
+}
+
+#[derive(clap::Args)]
+struct BackendArgs {
+    #[arg(long, env = "EKANT_BACKEND", value_enum, default_value = "docker")]
+    backend: BackendKind,
+
+    /// Statically linked ekant-agent binary. Defaults to `ekant-agent` next to this binary.
+    #[arg(long, env = "EKANT_AGENT_PATH")]
+    agent_path: Option<PathBuf>,
+
+    /// Docker: image used when the request does not name one.
+    #[arg(long, env = "EKANT_DEFAULT_IMAGE", default_value = "alpine:3.20")]
+    default_image: String,
+
+    /// Docker: the docker command.
+    #[arg(long, default_value = "docker")]
+    docker_bin: String,
+
+    /// Docker: send every call through `docker exec` instead of a socket in a
+    /// mounted folder. Needed for Docker Desktop on macOS and Windows.
+    #[arg(long)]
+    docker_exec_only: bool,
+
+    /// Firecracker: the firecracker binary.
+    #[arg(long, env = "EKANT_FIRECRACKER_BIN", default_value = "firecracker")]
+    firecracker_bin: PathBuf,
+
+    /// Firecracker: guest kernel (vmlinux).
+    #[arg(long, env = "EKANT_KERNEL")]
+    kernel: Option<PathBuf>,
+
+    /// Firecracker: root filesystem image built with images/build-rootfs.sh.
+    #[arg(long, env = "EKANT_ROOTFS")]
+    rootfs: Option<PathBuf>,
+
+    /// Directory for per-sandbox files.
+    #[arg(long, env = "EKANT_WORK_DIR", default_value = "/var/lib/ekant")]
+    work_dir: PathBuf,
+
+    /// Firecracker: how long to wait for a new VM's agent to answer.
+    #[arg(long, default_value_t = 20)]
+    boot_timeout_secs: u64,
+
+    /// Firecracker: boot every VM from scratch instead of restoring a snapshot.
+    #[arg(long)]
+    no_snapshots: bool,
+
+    /// Size of a sandbox when the request does not give one.
+    #[arg(long, default_value_t = 1)]
+    default_cpus: u32,
+
+    #[arg(long, default_value_t = 512)]
+    default_memory_mb: u32,
 }
 
 #[derive(clap::Args)]
@@ -43,15 +100,15 @@ struct ServeArgs {
     #[arg(long)]
     no_auth: bool,
 
-    #[arg(long, env = "EKANT_BACKEND", value_enum, default_value = "docker")]
-    backend: BackendKind,
-
-    /// Statically linked ekant-agent binary. Defaults to `ekant-agent` next to this binary.
-    #[arg(long, env = "EKANT_AGENT_PATH")]
-    agent_path: Option<PathBuf>,
+    #[command(flatten)]
+    backend: BackendArgs,
 
     #[arg(long, default_value_t = 32)]
     max_sandboxes: usize,
+
+    /// Sandboxes of the default size kept started, so a request gets one at once.
+    #[arg(long, env = "EKANT_WARM_POOL", default_value_t = 0)]
+    warm_pool: usize,
 
     /// Lifetime of a sandbox when the request does not give one.
     #[arg(long, default_value_t = 600)]
@@ -65,44 +122,36 @@ struct ServeArgs {
 
     #[arg(long, default_value_t = 4096)]
     max_memory_mb: u32,
+}
 
-    /// Docker: image used when the request does not name one.
-    #[arg(long, env = "EKANT_DEFAULT_IMAGE", default_value = "alpine:3.20")]
-    default_image: String,
+#[derive(clap::Args)]
+struct BenchArgs {
+    #[command(flatten)]
+    backend: BackendArgs,
 
-    /// Docker: the docker command.
-    #[arg(long, default_value = "docker")]
-    docker_bin: String,
-
-    /// Firecracker: the firecracker binary.
-    #[arg(long, env = "EKANT_FIRECRACKER_BIN", default_value = "firecracker")]
-    firecracker_bin: PathBuf,
-
-    /// Firecracker: guest kernel (vmlinux).
-    #[arg(long, env = "EKANT_KERNEL")]
-    kernel: Option<PathBuf>,
-
-    /// Firecracker: root filesystem image built with images/build-rootfs.sh.
-    #[arg(long, env = "EKANT_ROOTFS")]
-    rootfs: Option<PathBuf>,
-
-    /// Firecracker: directory for per-sandbox files.
-    #[arg(long, env = "EKANT_WORK_DIR", default_value = "/var/lib/ekant")]
-    work_dir: PathBuf,
-
-    /// Firecracker: how long to wait for a new VM's agent to answer.
+    /// Sandboxes started one after another.
     #[arg(long, default_value_t = 20)]
-    boot_timeout_secs: u64,
+    runs: usize,
+
+    /// Commands run in one sandbox.
+    #[arg(long, default_value_t = 200)]
+    execs: usize,
+
+    /// Sandboxes started at the same time.
+    #[arg(long, default_value_t = 10)]
+    parallel: usize,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
     let result = match cli.command {
         Commands::Serve(args) => serve(*args).await,
+        Commands::Bench(args) => run_bench(*args).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -120,20 +169,12 @@ fn default_agent_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("ekant-agent"))
 }
 
-async fn serve(args: ServeArgs) -> Result<(), String> {
-    let api_key = match (args.api_key, args.no_auth) {
-        (Some(_), true) => return Err("use either --api-key or --no-auth, not both".into()),
-        (Some(k), false) if k.len() < 16 => return Err("the API key must be at least 16 characters".into()),
-        (Some(k), false) => Some(Arc::new(k)),
-        (None, true) if args.listen.ip().is_loopback() => {
-            tracing::warn!("authentication is off; anyone on this machine can run code through Ekant");
-            None
-        }
-        (None, true) => return Err("--no-auth is only allowed on a loopback address".into()),
-        (None, false) => return Err("set an API key with --api-key or EKANT_API_KEY".into()),
-    };
+fn absolute(path: PathBuf) -> Result<PathBuf, String> {
+    std::path::absolute(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
 
-    let backend: Arc<dyn Backend> = match args.backend {
+fn build_backend(args: BackendArgs) -> Result<Arc<dyn Backend>, String> {
+    Ok(match args.backend {
         BackendKind::Docker => {
             let agent_path = args.agent_path.unwrap_or_else(default_agent_path);
             if !agent_path.is_file() {
@@ -142,11 +183,26 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
                     agent_path.display()
                 ));
             }
+            let socket_dir = if args.docker_exec_only {
+                None
+            } else {
+                match std::fs::create_dir_all(&args.work_dir).and_then(|_| std::path::absolute(&args.work_dir)) {
+                    Ok(dir) => Some(dir),
+                    Err(e) => {
+                        tracing::warn!(
+                            "could not use {}: {e}; calls will go through docker exec, which is slower",
+                            args.work_dir.display()
+                        );
+                        None
+                    }
+                }
+            };
             Arc::new(DockerBackend::new(DockerConfig {
                 docker_bin: args.docker_bin,
                 agent_path,
                 default_image: args.default_image,
                 pids_limit: 512,
+                socket_dir,
             }))
         }
         BackendKind::Firecracker => {
@@ -163,26 +219,53 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
             std::fs::create_dir_all(&args.work_dir)
                 .map_err(|e| format!("could not create {}: {e}", args.work_dir.display()))?;
             Arc::new(FirecrackerBackend::new(FirecrackerConfig {
-                firecracker_bin: args.firecracker_bin,
-                kernel,
-                rootfs,
-                work_dir: args.work_dir,
+                // A bare name is looked up on PATH; anything with a slash is
+                // made absolute, because Firecracker runs in each sandbox's folder.
+                firecracker_bin: if args.firecracker_bin.components().count() > 1 {
+                    absolute(args.firecracker_bin)?
+                } else {
+                    args.firecracker_bin
+                },
+                kernel: absolute(kernel)?,
+                rootfs: absolute(rootfs)?,
+                work_dir: absolute(args.work_dir)?,
                 boot_timeout: Duration::from_secs(args.boot_timeout_secs),
+                snapshots: !args.no_snapshots,
             }))
         }
+    })
+}
+
+async fn serve(args: ServeArgs) -> Result<(), String> {
+    let api_key = match (args.api_key, args.no_auth) {
+        (Some(_), true) => return Err("use either --api-key or --no-auth, not both".into()),
+        (Some(k), false) if k.len() < 16 => return Err("the API key must be at least 16 characters".into()),
+        (Some(k), false) => Some(Arc::new(k)),
+        (None, true) if args.listen.ip().is_loopback() => {
+            tracing::warn!("authentication is off; anyone on this machine can run code through Ekant");
+            None
+        }
+        (None, true) => return Err("--no-auth is only allowed on a loopback address".into()),
+        (None, false) => return Err("set an API key with --api-key or EKANT_API_KEY".into()),
     };
-    backend.cleanup_stale().await;
 
     let limits = Limits {
         max_sandboxes: args.max_sandboxes,
         max_cpus: args.max_cpus,
         max_memory_mb: args.max_memory_mb,
+        default_cpus: args.backend.default_cpus,
+        default_memory_mb: args.backend.default_memory_mb,
         default_ttl: Duration::from_secs(args.default_ttl_secs),
         max_ttl: Duration::from_secs(args.max_ttl_secs),
+        warm_pool: args.warm_pool,
         ..Limits::default()
     };
-    let manager = Manager::new(backend, limits);
+    let backend = build_backend(args.backend)?;
+    backend.cleanup_stale().await;
+    let manager = Manager::new(backend.clone(), limits);
+    backend.warm_up(&manager.default_spec()).await;
     let reaper = manager.spawn_reaper(Duration::from_secs(5));
+    let filler = manager.spawn_pool_filler();
     let app = router(AppState {
         manager: Arc::clone(&manager),
         api_key,
@@ -201,6 +284,28 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
 
     tracing::info!("shutting down, removing sandboxes");
     reaper.abort();
+    filler.abort();
     manager.destroy_all().await;
+    Ok(())
+}
+
+async fn run_bench(args: BenchArgs) -> Result<(), String> {
+    let limits = Limits {
+        default_cpus: args.backend.default_cpus,
+        default_memory_mb: args.backend.default_memory_mb,
+        ..Limits::default()
+    };
+    let backend = build_backend(args.backend)?;
+    let report = bench::run(
+        backend,
+        limits,
+        BenchOptions {
+            runs: args.runs,
+            execs: args.execs,
+            parallel: args.parallel,
+        },
+    )
+    .await?;
+    println!("{}", report.markdown());
     Ok(())
 }

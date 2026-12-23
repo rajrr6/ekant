@@ -29,14 +29,41 @@ client ──HTTP──▶ ekant (API, manager) ──▶ backend ──▶ sand
 - **`ekant-proto`** is the wire format between server and agent: one line
   of JSON per request and one per response, with bytes in base64.
 
+## Speed
+
+- **Snapshot start (Firecracker).** At startup Ekant boots one VM of the
+  default size, pauses it and snapshots its memory and state. New sandboxes
+  of that size are restored from the snapshot instead of booting a kernel.
+  The memory file is mapped copy-on-write, so restored VMs share its pages
+  until they change them. Every per-sandbox path in the VM config is
+  relative, and each Firecracker process runs inside its sandbox's own
+  folder, so one snapshot serves every sandbox. Other sizes cold boot.
+- **Cheap disk copies.** Each sandbox gets its own copy of the root
+  filesystem, made with a reflink where the filesystem supports it and a
+  sparse copy otherwise, so only the blocks in use are written.
+- **Warm pool.** With `--warm-pool N`, Ekant keeps N started sandboxes of
+  the default size waiting. A request takes one at once and a new one
+  starts in the background.
+- **Socket instead of `docker exec`.** The Docker backend mounts a private
+  folder into each container, and the agent answers on a Unix socket there.
+  A command round trip drops from about 95 ms with `docker exec` to under
+  1 ms. Docker Desktop cannot share sockets this way, so
+  `--docker-exec-only` keeps the old path.
+- **No polling.** The agent waits on each command with a blocking call on a
+  helper thread, so results come back the moment the command exits.
+
+`ekant bench` measures all of this on your machine, and CI publishes the
+numbers for every change, next to Docker, gVisor and Microsandbox on the
+same runner (`bench/compare.sh`).
+
 ## Why these choices
 
 - **One request per connection.** It keeps the agent simple and makes
   calls independent: a slow command never blocks a file read.
 - **The agent as init.** A microVM needs no distribution init system, so it
   boots straight into the agent.
-- **No network by default.** Phase 3 adds network access only through
-  Dwarpal, where every call is checked against rules and logged.
+- **No network by default.** Phase 3 adds network access only through an
+  egress proxy, where every call is checked against rules and logged.
 
 ## Limits of this release
 
@@ -44,4 +71,9 @@ client ──HTTP──▶ ekant (API, manager) ──▶ backend ──▶ sand
   should run it under Firecracker's `jailer`, which a later phase adds.
 - Every Firecracker sandbox uses the configured root filesystem. Templates
   per sandbox come in phase 5.
+- Sandboxes restored from one snapshot start with the same memory, which
+  includes the kernel's random number state. The guest kernel reseeds from
+  the host's virtio entropy over time; workloads that generate keys at the
+  very start of a sandbox should seed explicitly. Phase 5 adds a reseed
+  step after restore.
 - Sandbox state lives in memory. A restart removes old sandboxes at startup.

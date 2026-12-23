@@ -6,9 +6,10 @@ Linux with KVM, or a Docker container for development. Your agent creates a
 sandbox, runs commands, moves files in and out, and throws it away, all
 through one small HTTP API on your own hardware.
 
-> Status: early. Phase 1 of the [roadmap](ROADMAP.md) is done: the core
-> sandbox, both backends, the API and end-to-end tests in CI that boot a
-> real microVM. Network access, snapshots and SDKs come next.
+> Status: early. Phases 1 and 2 of the [roadmap](ROADMAP.md) are done: the
+> core sandbox, both backends, the API, snapshot starts, a warm pool and a
+> benchmark, with end-to-end tests in CI that boot real microVMs. Network
+> rules and SDKs come next.
 
 ## Why
 
@@ -25,6 +26,10 @@ you run yourself:
 - **Hard limits**: CPUs, memory, processes, command timeouts that kill the
   whole process group, capped output, and a lifetime after which the
   sandbox is removed.
+- **Fast**: sandboxes of the default size are restored from a snapshot
+  instead of booted, a warm pool can hand one out at once, and a command
+  round trip takes well under a millisecond on Docker. See
+  [Performance](#performance).
 - **Small**: the server is one binary, and the agent inside each sandbox is
   a 1 MB static binary.
 
@@ -79,6 +84,49 @@ sudo images/build-rootfs.sh \
 
 `build-rootfs.sh` turns any container image into the VM's root filesystem,
 so a sandbox with Python is `images/build-rootfs.sh AGENT out.ext4 python:3.12-alpine`.
+
+## Performance
+
+```sh
+ekant bench --agent-path target/x86_64-unknown-linux-musl/release/ekant-agent    # Docker
+ekant bench --backend firecracker --kernel ... --rootfs ...                     # Firecracker
+bench/compare.sh                                                                 # Docker, gVisor, Microsandbox
+```
+
+First numbers from CI (GitHub's standard Linux runner, nested
+virtualization, December 2026):
+
+| Start, run `true`, remove | p50 |
+|---|---|
+| Ekant, Firecracker restored from a snapshot | 78 ms |
+| Ekant, Docker backend | 169 ms |
+| `docker run --rm` | 174 ms |
+| Ekant, Firecracker cold boot | 1111 ms |
+| Microsandbox, `msb run` | 1566 ms |
+
+| Other measures | Firecracker (snapshot) | Docker backend |
+|---|---|---|
+| Start a sandbox | 35 ms | 121 ms |
+| Command round trip | 1.2 ms | 0.4 ms (`docker exec`: 59 ms) |
+| Hand out from the warm pool | 0.02 ms | 0.03 ms |
+| Sandboxes started per second, 10 at once | 72 | 22 |
+
+`ekant bench` prints a Markdown table: time to start a sandbox, its first
+command, a full start-run-remove cycle, a command round trip, a hand-out
+from the warm pool, and how many sandboxes start per second. CI runs it on
+every change and posts the tables in the run summary, next to
+`bench/compare.sh` for other tools on the same runner. CI runners are
+shared machines with nested virtualization, so treat those numbers as a
+first look and measure on your own hardware.
+
+Useful flags for `ekant serve`:
+
+- `--warm-pool N` keeps N started sandboxes of the default size ready.
+- `--default-cpus` and `--default-memory-mb` set the default size, which is
+  the size the Firecracker snapshot and the warm pool use.
+- `--no-snapshots` makes every Firecracker sandbox cold boot.
+- `--docker-exec-only` sends Docker calls through `docker exec`, for Docker
+  Desktop on macOS and Windows.
 
 ## API
 

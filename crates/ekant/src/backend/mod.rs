@@ -42,6 +42,11 @@ pub trait Backend: Send + Sync + 'static {
     /// Removes anything an earlier run left behind. Called once at startup.
     async fn cleanup_stale(&self) {}
 
+    /// Prepares to start sandboxes of the default size quickly, for example
+    /// by pulling an image or booting a VM once to snapshot it. Called once
+    /// at startup, after [`Backend::cleanup_stale`]. Failure only costs speed.
+    async fn warm_up(&self, _default: &SandboxSpec) {}
+
     /// Creates and starts a sandbox, returning once its agent answers.
     async fn create(&self, id: &str, spec: &SandboxSpec) -> Result<(), BackendError>;
 

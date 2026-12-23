@@ -117,23 +117,29 @@ pub fn exec(r: ExecRequest) -> Result<ExecResult, String> {
     let stderr = spawn_reader(child.stderr.take().expect("piped"), done_tx);
 
     let deadline = started + Duration::from_millis(r.timeout_ms.max(1));
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(e) => return Err(format!("waiting for command failed: {e}")),
-        }
-        if Instant::now() >= deadline {
-            timed_out = true;
+    // Wait on a helper thread so the result comes back the moment the
+    // command exits, with no polling delay.
+    let (status_tx, status_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = status_tx.send(child.wait());
+    });
+    let left = deadline.saturating_duration_since(Instant::now());
+    let (status, timed_out) = match status_rx.recv_timeout(left) {
+        Ok(status) => (status, false),
+        Err(_) => {
             // SAFETY: kill(2) with a negative pid signals the process group.
             unsafe {
                 libc::kill(-pgid, libc::SIGKILL);
             }
-            break child.wait().map_err(|e| format!("waiting for command failed: {e}"))?;
+            (
+                status_rx
+                    .recv()
+                    .map_err(|e| format!("waiting for command failed: {e}"))?,
+                true,
+            )
         }
-        thread::sleep(Duration::from_millis(2));
     };
+    let status = status.map_err(|e| format!("waiting for command failed: {e}"))?;
     if timed_out {
         // Anything left in the group is still holding the pipes.
         unsafe {

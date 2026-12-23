@@ -6,4 +6,5 @@
 
 pub mod api;
 pub mod backend;
+pub mod bench;
 pub mod manager;

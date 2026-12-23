@@ -16,6 +16,9 @@ jobs:
   test:
     name: fmt, clippy, test
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -29,6 +32,9 @@ jobs:
   licenses:
     name: licenses and advisories
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
@@ -36,6 +42,9 @@ jobs:
   docker:
     name: docker backend end to end
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -49,11 +58,19 @@ jobs:
           EKANT_TEST_DOCKER: "1"
         run: |
           export EKANT_AGENT_PATH="$PWD/target/$MUSL/release/ekant-agent"
-          cargo test --locked -p ekant --test backends docker_backend -- --nocapture
+          cargo test --locked -p ekant --test backends docker -- --nocapture --test-threads 1
+      - name: Benchmark
+        run: |
+          cargo build --release --locked -p ekant
+          ./target/release/ekant bench --agent-path "target/$MUSL/release/ekant-agent" \
+            --work-dir "$RUNNER_TEMP/ekant" | tee -a "$GITHUB_STEP_SUMMARY"
 
   firecracker:
     name: firecracker backend end to end (KVM)
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -82,3 +99,28 @@ jobs:
           export EKANT_KERNEL="$PWD/.firecracker/vmlinux"
           export EKANT_ROOTFS="$PWD/.firecracker/rootfs.ext4"
           cargo test --locked -p ekant --test backends firecracker_backend -- --nocapture
+      - name: Benchmark Ekant
+        run: |
+          cargo build --release --locked -p ekant
+          ./target/release/ekant bench --backend firecracker \
+            --firecracker-bin .firecracker/firecracker --kernel .firecracker/vmlinux \
+            --rootfs .firecracker/rootfs.ext4 --work-dir "$RUNNER_TEMP/ekant" | tee -a "$GITHUB_STEP_SUMMARY"
+          ./target/release/ekant bench --backend firecracker --no-snapshots --runs 10 --parallel 0 \
+            --firecracker-bin .firecracker/firecracker --kernel .firecracker/vmlinux \
+            --rootfs .firecracker/rootfs.ext4 --work-dir "$RUNNER_TEMP/ekant-cold" \
+            | sed 's/^### Ekant benchmark: firecracker backend/### Ekant benchmark: firecracker backend, cold boot (no snapshot)/' \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Install gVisor for comparison
+        continue-on-error: true
+        run: |
+          url=https://storage.googleapis.com/gvisor/releases/release/latest/$(uname -m)
+          wget -q "$url/gvisor.tar.zstd" "$url/gvisor.tar.zstd.sha512"
+          sha512sum -c gvisor.tar.zstd.sha512
+          sudo tar --zstd -xf gvisor.tar.zstd -C /usr/local/bin
+          sudo /usr/local/bin/runsc install
+          sudo systemctl reload docker
+      - name: Install Microsandbox for comparison
+        continue-on-error: true
+        run: npm install -g microsandbox
+      - name: Benchmark other tools on this runner
+        run: bench/compare.sh 10 | tee -a "$GITHUB_STEP_SUMMARY"
