@@ -62,8 +62,11 @@ same runner (`bench/compare.sh`).
   calls independent: a slow command never blocks a file read.
 - **The agent as init.** A microVM needs no distribution init system, so it
   boots straight into the agent.
-- **No network by default.** Phase 3 adds network access only through an
-  egress proxy, where every call is checked against rules and logged.
+- **No network by default.** A sandbox has no network device. Outbound
+  calls go through an HTTP proxy on the host, where each request is checked
+  against the sandbox's rules, secrets are added and the call is logged
+  ([NETWORK.md](NETWORK.md)). The proxy sits on the only way out, so it
+  needs no cooperation from the code inside beyond using a proxy.
 
 ## Limits of this release
 

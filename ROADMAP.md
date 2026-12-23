@@ -8,7 +8,7 @@ Ekant grows in eight phases. Each one ends with tests in CI.
 2. **Speed** (done): snapshot restore, a warm pool of started sandboxes,
    a socket channel for Docker, and `ekant bench` with a comparison against
    Docker, gVisor and Microsandbox in CI.
-3. **Network rules**: optional network access through an egress proxy
+3. **Network rules** (done): optional network access through an egress proxy
    with rules in the style of [Dwarpal](https://github.com/rajrr6/dwarpal):
    calls allowed by domain, method and path, API keys added on the way out
    so the code never sees them, and every call logged.

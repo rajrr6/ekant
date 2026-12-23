@@ -5,12 +5,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ekant_proto::{ExecRequest, ExecResult, MAX_FILE_BYTES, Request, Response};
+use ekant_proto::{EGRESS_CA_PATH, ExecRequest, ExecResult, MAX_FILE_BYTES, Request, Response};
 use serde::Serialize;
 use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant;
 
 use crate::backend::{Backend, BackendError, SandboxSpec};
+use crate::egress::{self, EgressConfig, LogEntry, Policy, PolicyView, SandboxNet};
 
 /// Extra time a backend call gets beyond the command's own timeout.
 const CALL_SLACK: Duration = Duration::from_secs(15);
@@ -55,6 +56,8 @@ pub struct CreateOptions {
     pub cpus: Option<u32>,
     pub memory_mb: Option<u32>,
     pub ttl: Option<Duration>,
+    /// Network rules. Without them the sandbox has no network access.
+    pub network: Option<Policy>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -69,6 +72,8 @@ pub struct SandboxInfo {
     pub created_at: u64,
     /// Unix seconds. The sandbox is removed at this time.
     pub expires_at: u64,
+    /// Whether this sandbox can be given network rules.
+    pub network: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -92,6 +97,19 @@ struct Entry {
     info: SandboxInfo,
     ready: bool,
     deadline: Instant,
+    net: Option<Net>,
+}
+
+/// A sandbox's network state and the task serving its proxy socket.
+struct Net {
+    state: Arc<SandboxNet>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 pub struct Manager {
@@ -99,8 +117,9 @@ pub struct Manager {
     limits: Limits,
     sandboxes: Mutex<HashMap<String, Entry>>,
     /// Started sandboxes of the default size, oldest first.
-    pool: Mutex<Vec<String>>,
+    pool: Mutex<Vec<(String, Option<Net>)>>,
     pool_wanted: Notify,
+    egress: Arc<EgressConfig>,
 }
 
 fn unix_now() -> u64 {
@@ -112,13 +131,66 @@ fn unix_now() -> u64 {
 
 impl Manager {
     pub fn new(backend: Arc<dyn Backend>, limits: Limits) -> Arc<Self> {
+        Self::with_egress(backend, limits, Arc::new(EgressConfig::default()))
+    }
+
+    pub fn with_egress(backend: Arc<dyn Backend>, limits: Limits, egress: Arc<EgressConfig>) -> Arc<Self> {
         Arc::new(Self {
             backend,
             limits,
             sandboxes: Mutex::new(HashMap::new()),
             pool: Mutex::new(Vec::new()),
             pool_wanted: Notify::new(),
+            egress,
         })
+    }
+
+    /// Starts a sandbox and, where the backend allows it, its network
+    /// proxy and certificate authority. Network rules start empty.
+    async fn start(&self, id: &str, spec: &SandboxSpec) -> Result<Option<Net>, ManagerError> {
+        self.backend.create(id, spec).await?;
+        match self.start_net(id).await {
+            Ok(net) => Ok(net),
+            Err(e) => {
+                let _ = self.backend.destroy(id).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn start_net(&self, id: &str) -> Result<Option<Net>, ManagerError> {
+        let Some(path) = self.backend.egress_socket(id) else {
+            return Ok(None);
+        };
+        let state = SandboxNet::new(id, Arc::clone(&self.egress)).map_err(ManagerError::Invalid)?;
+        let listener = egress::proxy::bind(&path).map_err(|e| {
+            ManagerError::Backend(BackendError::Start(format!(
+                "could not open the network socket {}: {e}",
+                path.display()
+            )))
+        })?;
+        let task = tokio::spawn(egress::proxy::serve(listener, Arc::clone(&state)));
+        let net = Net { state, task };
+        let ca = net.state.ca_pem().into_bytes();
+        match self
+            .backend
+            .call(
+                id,
+                &Request::WriteFile {
+                    path: EGRESS_CA_PATH.into(),
+                    data: ca,
+                    mode: Some(0o644),
+                },
+                SHORT_CALL,
+            )
+            .await?
+        {
+            Response::Written { .. } => Ok(Some(net)),
+            Response::Error { message } => Err(ManagerError::Agent(format!(
+                "could not install the sandbox's certificate authority: {message}"
+            ))),
+            other => Err(unexpected(other)),
+        }
     }
 
     /// The size used when a request does not ask for one.
@@ -143,8 +215,8 @@ impl Manager {
             loop {
                 while this.pool.lock().await.len() < this.limits.warm_pool {
                     let id = new_id();
-                    match this.backend.create(&id, &spec).await {
-                        Ok(()) => this.pool.lock().await.push(id),
+                    match this.start(&id, &spec).await {
+                        Ok(net) => this.pool.lock().await.push((id, net)),
                         Err(e) => {
                             tracing::warn!("could not start a warm sandbox: {e}");
                             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -156,7 +228,7 @@ impl Manager {
         })
     }
 
-    async fn take_from_pool(&self) -> Option<String> {
+    async fn take_from_pool(&self) -> Option<(String, Option<Net>)> {
         if self.limits.warm_pool == 0 {
             return None;
         }
@@ -165,6 +237,11 @@ impl Manager {
         drop(pool);
         self.pool_wanted.notify_one();
         id
+    }
+
+    /// Whether sandboxes on this server can be given network access.
+    pub fn has_network(&self) -> bool {
+        self.backend.egress_socket(&new_id()).is_some()
     }
 
     pub fn backend_kind(&self) -> &'static str {
@@ -198,6 +275,14 @@ impl Manager {
                 l.max_ttl.as_secs()
             )));
         }
+        if let Some(policy) = &opts.network {
+            policy
+                .validate()
+                .map_err(|e| ManagerError::Invalid(format!("network: {e}")))?;
+            if !policy.allow.is_empty() && !self.has_network() {
+                return Err(no_network());
+            }
+        }
         if let Some(image) = &opts.image
             && (image.is_empty() || image.starts_with('-') || image.chars().any(char::is_whitespace))
         {
@@ -209,12 +294,13 @@ impl Manager {
             cpus,
             memory_mb,
         };
-        let pooled = if spec == self.default_spec() {
+        let mut pooled = if spec == self.default_spec() {
             self.take_from_pool().await
         } else {
             None
         };
-        let id = pooled.clone().unwrap_or_else(new_id);
+        let from_pool = pooled.is_some();
+        let id = pooled.as_ref().map(|(id, _)| id.clone()).unwrap_or_else(new_id);
         let now = unix_now();
         let info = SandboxInfo {
             id: id.clone(),
@@ -224,14 +310,15 @@ impl Manager {
             memory_mb,
             created_at: now,
             expires_at: now + ttl.as_secs(),
+            network: self.backend.egress_socket(&id).is_some(),
         };
         {
             let mut map = self.sandboxes.lock().await;
             if map.len() >= l.max_sandboxes {
                 drop(map);
-                if let Some(id) = pooled {
+                if let Some(p) = pooled {
                     // Put it back for the next request.
-                    self.pool.lock().await.insert(0, id);
+                    self.pool.lock().await.insert(0, p);
                 }
                 return Err(ManagerError::Full(l.max_sandboxes));
             }
@@ -239,30 +326,64 @@ impl Manager {
                 id.clone(),
                 Entry {
                     info: info.clone(),
-                    ready: pooled.is_some(),
+                    ready: from_pool,
                     deadline: Instant::now() + ttl,
+                    net: pooled.take().and_then(|(_, net)| net),
                 },
             );
         }
-        if pooled.is_some() {
+        if from_pool {
             tracing::info!(id, "sandbox handed out from the warm pool");
-            return Ok(info);
-        }
-
-        match self.backend.create(&id, &spec).await {
-            Ok(()) => {
-                if let Some(e) = self.sandboxes.lock().await.get_mut(&id) {
-                    e.ready = true;
+        } else {
+            match self.start(&id, &spec).await {
+                Ok(net) => {
+                    if let Some(e) = self.sandboxes.lock().await.get_mut(&id) {
+                        e.ready = true;
+                        e.net = net;
+                    }
+                    tracing::info!(id, backend = self.backend.kind(), "sandbox created");
                 }
-                tracing::info!(id, backend = self.backend.kind(), "sandbox created");
-                Ok(info)
-            }
-            Err(e) => {
-                self.sandboxes.lock().await.remove(&id);
-                tracing::warn!(id, "sandbox failed to start: {e}");
-                Err(e.into())
+                Err(e) => {
+                    self.sandboxes.lock().await.remove(&id);
+                    tracing::warn!(id, "sandbox failed to start: {e}");
+                    return Err(e);
+                }
             }
         }
+        if let Some(policy) = opts.network
+            && let Err(e) = self.set_network(&id, policy).await
+        {
+            let _ = self.destroy(&id).await;
+            return Err(e);
+        }
+        Ok(info)
+    }
+
+    async fn net(&self, id: &str) -> Result<Arc<SandboxNet>, ManagerError> {
+        match self.sandboxes.lock().await.get(id) {
+            None => Err(ManagerError::NotFound(id.to_string())),
+            Some(e) if !e.ready => Err(ManagerError::Starting(id.to_string())),
+            Some(e) => e.net.as_ref().map(|n| Arc::clone(&n.state)).ok_or_else(no_network),
+        }
+    }
+
+    /// Replaces a sandbox's network rules. New requests follow them at once.
+    pub async fn set_network(&self, id: &str, policy: Policy) -> Result<PolicyView, ManagerError> {
+        let net = self.net(id).await?;
+        net.set_policy(policy)
+            .map_err(|e| ManagerError::Invalid(format!("network: {e}")))?;
+        tracing::info!(id, rules = net.policy().allow.len(), "network rules set");
+        Ok(net.policy().view())
+    }
+
+    /// A sandbox's network rules, without secret values.
+    pub async fn network(&self, id: &str) -> Result<PolicyView, ManagerError> {
+        Ok(self.net(id).await?.policy().view())
+    }
+
+    /// Recent outbound calls from a sandbox, oldest first.
+    pub async fn network_log(&self, id: &str) -> Result<Vec<LogEntry>, ManagerError> {
+        Ok(self.net(id).await?.log())
     }
 
     pub async fn list(&self) -> Vec<SandboxInfo> {
@@ -280,11 +401,12 @@ impl Manager {
             .ok_or_else(|| ManagerError::NotFound(id.to_string()))
     }
 
-    async fn ensure_ready(&self, id: &str) -> Result<(), ManagerError> {
+    /// Returns whether the sandbox has network access.
+    async fn ensure_ready(&self, id: &str) -> Result<bool, ManagerError> {
         match self.sandboxes.lock().await.get(id) {
             None => Err(ManagerError::NotFound(id.to_string())),
             Some(e) if !e.ready => Err(ManagerError::Starting(id.to_string())),
-            Some(_) => Ok(()),
+            Some(e) => Ok(e.net.is_some()),
         }
     }
 
@@ -305,7 +427,12 @@ impl Manager {
             )));
         }
         req.timeout_ms = timeout.as_millis() as u64;
-        self.ensure_ready(id).await?;
+        if self.ensure_ready(id).await? {
+            // Point common tools at the proxy, unless the caller set them.
+            for (k, v) in egress::exec_env() {
+                req.env.entry(k.to_string()).or_insert(v);
+            }
+        }
         match self.backend.call(id, &Request::Exec(req), timeout + CALL_SLACK).await? {
             Response::Exec(r) => Ok(r),
             Response::Error { message } => Err(ManagerError::Agent(message)),
@@ -397,11 +524,19 @@ impl Manager {
     /// Removes every sandbox. Used on shutdown.
     pub async fn destroy_all(&self) {
         let mut ids: Vec<String> = self.sandboxes.lock().await.drain().map(|(id, _)| id).collect();
-        ids.append(&mut *self.pool.lock().await);
+        ids.extend(self.pool.lock().await.drain(..).map(|(id, _)| id));
         for id in ids {
             let _ = self.backend.destroy(&id).await;
         }
     }
+}
+
+fn no_network() -> ManagerError {
+    ManagerError::Invalid(
+        "this server's backend cannot give sandboxes network access (Docker needs a socket folder; \
+         --docker-exec-only has no network)"
+            .into(),
+    )
 }
 
 fn new_id() -> String {

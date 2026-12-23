@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use ekant::api::{AppState, router};
 use ekant::backend::{Backend, DockerBackend, DockerConfig, FirecrackerBackend, FirecrackerConfig};
 use ekant::bench::{self, BenchOptions};
+use ekant::egress::EgressConfig;
 use ekant::manager::{Limits, Manager};
 use tracing_subscriber::EnvFilter;
 
@@ -109,6 +110,18 @@ struct ServeArgs {
     /// Sandboxes of the default size kept started, so a request gets one at once.
     #[arg(long, env = "EKANT_WARM_POOL", default_value_t = 0)]
     warm_pool: usize,
+
+    /// Extra certificate authorities (PEM) to trust for servers that
+    /// sandboxes call, on top of the public web roots. For internal
+    /// services.
+    #[arg(long, env = "EKANT_EGRESS_CA_FILE")]
+    egress_ca_file: Option<PathBuf>,
+
+    /// Let network rules reach private, loopback and link-local addresses.
+    /// Off by default, so no rule can reach this host's own network or a
+    /// cloud metadata service.
+    #[arg(long, env = "EKANT_EGRESS_ALLOW_PRIVATE")]
+    egress_allow_private: bool,
 
     /// Lifetime of a sandbox when the request does not give one.
     #[arg(long, default_value_t = 600)]
@@ -262,7 +275,8 @@ async fn serve(args: ServeArgs) -> Result<(), String> {
     };
     let backend = build_backend(args.backend)?;
     backend.cleanup_stale().await;
-    let manager = Manager::new(backend.clone(), limits);
+    let egress = EgressConfig::from_file(args.egress_ca_file.as_deref(), args.egress_allow_private)?;
+    let manager = Manager::with_egress(backend.clone(), limits, Arc::new(egress));
     backend.warm_up(&manager.default_spec()).await;
     let reaper = manager.spawn_reaper(Duration::from_secs(5));
     let filler = manager.spawn_pool_filler();

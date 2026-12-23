@@ -386,3 +386,44 @@ async fn warm_pool_hands_out_started_sandboxes() {
     assert_eq!(manager.pool_len().await, 2);
     filler.abort();
 }
+
+#[tokio::test]
+async fn network_rules_need_a_backend_with_network() {
+    let (app, _, _) = setup(Limits::default());
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/v1/sandboxes",
+        Some(json!({"network": {"allow": [{"host": "api.github.com"}]}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("network"), "{body}");
+
+    // Mistakes in rules are reported before anything starts.
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/v1/sandboxes",
+        Some(
+            json!({"network": {"allow": [], "secrets": [{"host": "x.com", "header": "Authorization", "value": "v"}]}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("no allow rule"), "{body}");
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/v1/sandboxes",
+        Some(json!({"network": {"allow": [{"host": "x.com", "nope": 1}]}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let id = new_sandbox(&app).await;
+    let (status, _) = send(&app, "GET", &format!("/v1/sandboxes/{id}/network"), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = send(&app, "GET", "/v1/sandboxes/sb_missing/network/log", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

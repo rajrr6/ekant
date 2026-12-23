@@ -18,6 +18,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use ekant_proto::EGRESS_VSOCK_PORT;
 use ekant_proto::{AGENT_VSOCK_PORT, Request, Response};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -407,6 +408,17 @@ impl Backend for FirecrackerBackend {
     async fn call(&self, id: &str, req: &Request, timeout: Duration) -> Result<Response, BackendError> {
         check_id(id)?;
         call_dir(&self.dir(id), req, timeout).await
+    }
+
+    fn egress_socket(&self, id: &str) -> Option<PathBuf> {
+        // Firecracker hands a guest's connection to host port N to
+        // `<uds_path>_N` next to the vsock socket.
+        Some(
+            self.config
+                .work_dir
+                .join(id)
+                .join(format!("vsock.sock_{EGRESS_VSOCK_PORT}")),
+        )
     }
 
     async fn destroy(&self, id: &str) -> Result<(), BackendError> {

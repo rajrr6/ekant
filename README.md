@@ -6,10 +6,10 @@ Linux with KVM, or a Docker container for development. Your agent creates a
 sandbox, runs commands, moves files in and out, and throws it away, all
 through one small HTTP API on your own hardware.
 
-> Status: early. Phases 1 and 2 of the [roadmap](ROADMAP.md) are done: the
-> core sandbox, both backends, the API, snapshot starts, a warm pool and a
-> benchmark, with end-to-end tests in CI that boot real microVMs. Network
-> rules and SDKs come next.
+> Status: early. Phases 1 to 3 of the [roadmap](ROADMAP.md) are done: the
+> core sandbox, both backends, the API, snapshot starts, a warm pool, a
+> benchmark, and network rules, with end-to-end tests in CI that boot real
+> microVMs. SDKs come next.
 
 ## Why
 
@@ -20,9 +20,10 @@ cannot send code or data to a third party. Ekant is a single Rust binary
 you run yourself:
 
 - **Real isolation**: one microVM per sandbox, with its own kernel.
-- **No network by default**: sandboxes start with no network device at all.
-  Phase 3 adds access through [Dwarpal](https://github.com/rajrr6/dwarpal),
-  with rules per domain, method and path, and a log of every call.
+- **No network by default**: sandboxes have no network device at all. Give
+  one [network rules](docs/NETWORK.md) and it can call exactly those hosts,
+  methods and paths through a proxy on the host, which adds your API keys
+  on the way out so the code inside never sees them, and logs every call.
 - **Hard limits**: CPUs, memory, processes, command timeouts that kill the
   whole process group, capped output, and a lifetime after which the
   sandbox is removed.
@@ -101,6 +102,7 @@ virtualization, December 2026):
 | Ekant, Firecracker restored from a snapshot | 78 ms |
 | Ekant, Docker backend | 169 ms |
 | `docker run --rm` | 174 ms |
+| gVisor, `docker run --runtime=runsc` | 165 ms |
 | Ekant, Firecracker cold boot | 1111 ms |
 | Microsandbox, `msb run` | 1566 ms |
 
@@ -134,13 +136,16 @@ All routes under `/v1` need `Authorization: Bearer <key>`.
 
 | Method | Path | What it does |
 |---|---|---|
-| `POST` | `/v1/sandboxes` | Create. Body (all optional): `image`, `cpus`, `memory_mb`, `ttl_secs`. |
+| `POST` | `/v1/sandboxes` | Create. Body (all optional): `image`, `cpus`, `memory_mb`, `ttl_secs`, `network`. |
 | `GET` | `/v1/sandboxes` | List live sandboxes. |
 | `GET` | `/v1/sandboxes/{id}` | One sandbox. |
 | `DELETE` | `/v1/sandboxes/{id}` | Remove now. |
 | `POST` | `/v1/sandboxes/{id}/exec` | Run a command. Body: `cmd`, `env`, `cwd`, `stdin`, `timeout_secs`. |
 | `PUT` | `/v1/sandboxes/{id}/files?path=/abs/path&mode=755` | Write the request body to a file (up to 64 MiB). |
 | `GET` | `/v1/sandboxes/{id}/files?path=/abs/path` | Read a file. |
+| `PUT` | `/v1/sandboxes/{id}/network` | Replace the [network rules](docs/NETWORK.md). |
+| `GET` | `/v1/sandboxes/{id}/network` | The rules, without secret values. |
+| `GET` | `/v1/sandboxes/{id}/network/log` | Recent outbound calls. |
 | `GET` | `/healthz` | Health check, no key needed. |
 
 Errors come back as `{"error": "..."}` with a fitting status: 400 for a bad
@@ -151,7 +156,11 @@ fails inside the sandbox, 429 when the sandbox limit is reached.
 
 - Use the **Firecracker** backend for code you do not trust. The Docker
   backend shares the host kernel and is meant for development.
-- Sandboxes have no network. The API listens on `127.0.0.1` by default and
+- Sandboxes have no network device. Outbound HTTP and HTTPS go only through
+  the host's proxy, under rules per sandbox; private addresses, including
+  cloud metadata, are refused unless you allow them. Secrets stay on the
+  host. See [docs/NETWORK.md](docs/NETWORK.md).
+- The API listens on `127.0.0.1` by default and
   refuses to start without an API key unless you pass `--no-auth`, which
   only works on a loopback address.
 - This release starts Firecracker directly. On production hosts, run it

@@ -16,6 +16,18 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// vsock port the agent listens on inside a microVM.
 pub const AGENT_VSOCK_PORT: u32 = 1024;
 
+/// TCP port on 127.0.0.1 inside every sandbox where the agent accepts
+/// outbound HTTP proxy connections and passes them to the host.
+pub const EGRESS_PROXY_PORT: u16 = 3128;
+
+/// vsock port on the host (CID 2) that a microVM's agent sends outbound
+/// connections to. Firecracker hands them to `<vsock uds>_1025` on the host.
+pub const EGRESS_VSOCK_PORT: u32 = 1025;
+
+/// Where the sandbox's own certificate authority is written, so programs
+/// inside trust the host's egress proxy.
+pub const EGRESS_CA_PATH: &str = "/run/ekant/ca.pem";
+
 /// Largest frame either side will read, in bytes. A 64 MiB file is about
 /// 86 MiB once base64 encoded, so this leaves room for the JSON around it.
 pub const MAX_FRAME_BYTES: usize = 96 * 1024 * 1024;

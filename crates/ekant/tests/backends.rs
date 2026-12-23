@@ -10,8 +10,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod common;
+
 use ekant::backend::{Backend, DockerBackend, DockerConfig, FirecrackerBackend, FirecrackerConfig};
-use ekant::manager::{CreateOptions, Limits, Manager};
+use ekant::egress::{AllowRule, EgressConfig, Policy, SecretRule};
+use ekant::manager::{CreateOptions, Limits, Manager, ManagerError};
 use ekant_proto::ExecRequest;
 
 fn env(name: &str) -> Option<String> {
@@ -154,6 +157,93 @@ async fn scenario(backend: Arc<dyn Backend>) {
     pooled.destroy_all().await;
 }
 
+/// Network access through the proxy, from inside a real sandbox. `image`
+/// must have curl.
+async fn network_scenario(backend: Arc<dyn Backend>, image: Option<String>) {
+    let up = common::start().await;
+    // The stand-in API listens on this host's loopback, which only a server
+    // started with --egress-allow-private may reach.
+    let egress = EgressConfig::new(Some(up.ca_pem.as_bytes()), true).unwrap();
+    let manager = Manager::with_egress(backend.clone(), Limits::default(), Arc::new(egress));
+    let (hp, p) = (up.https.port(), up.http.port());
+    let started = Instant::now();
+    let info = manager
+        .create(CreateOptions {
+            image,
+            network: Some(Policy {
+                allow: vec![AllowRule {
+                    host: "localhost".into(),
+                    methods: vec!["GET".into()],
+                    paths: vec!["/auth".into(), "/ok/**".into()],
+                    ports: vec![hp, p],
+                }],
+                secrets: vec![SecretRule {
+                    host: "localhost".into(),
+                    header: "Authorization".into(),
+                    value: common::SECRET.into(),
+                }],
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("create with network rules");
+    eprintln!(
+        "{} sandbox with network rules ready in {:?}",
+        info.backend,
+        started.elapsed()
+    );
+    assert!(info.network);
+    let id = info.id;
+    // localhost is normally left out of the proxy; here it is the outside API.
+    let curl = |args: &str| {
+        let mut req = sh(&format!("curl -sS --max-time 10 -w ' %{{http_code}}' {args} 2>&1"));
+        req.env.insert("NO_PROXY".into(), String::new());
+        req.env.insert("no_proxy".into(), String::new());
+        req
+    };
+    let run = |args: &'static str| {
+        let manager = Arc::clone(&manager);
+        let id = id.clone();
+        let req = curl(&args.replace("{hp}", &hp.to_string()).replace("{p}", &p.to_string()));
+        async move {
+            let r = manager.exec(&id, req, None).await.unwrap();
+            String::from_utf8_lossy(&r.stdout).trim().to_string()
+        }
+    };
+    assert_eq!(run("https://localhost:{hp}/auth").await, "authorized 200");
+    assert_eq!(run("http://localhost:{p}/auth").await, "authorized 200");
+    assert_eq!(run("https://localhost:{hp}/ok/x").await, "ok GET /ok/x 200");
+    let denied = run("https://localhost:{hp}/admin").await;
+    assert!(denied.ends_with("403") && denied.contains("not allowed"), "{denied}");
+    let denied = run("-X POST https://localhost:{hp}/ok/x").await;
+    assert!(denied.ends_with("403"), "{denied}");
+    let denied = run("https://example.com/").await;
+    assert!(denied.contains("403") || denied.contains("CONNECT"), "{denied}");
+    // Without the proxy there is no way out at all.
+    let direct = run("--noproxy '*' --connect-timeout 3 http://1.1.1.1/").await;
+    assert!(direct.ends_with("000"), "{direct}");
+    // The secret never entered the sandbox.
+    let r = manager.exec(&id, sh("env; cat /run/ekant/ca.pem"), None).await.unwrap();
+    let all = String::from_utf8_lossy(&r.stdout);
+    assert!(!all.contains("s3cret"));
+    assert!(all.contains("HTTPS_PROXY=http://127.0.0.1:3128"));
+    assert!(all.contains("BEGIN CERTIFICATE"));
+
+    let log = manager.network_log(&id).await.unwrap();
+    assert!(
+        log.iter()
+            .any(|e| e.allowed && e.path == "/auth" && e.status == Some(200))
+    );
+    assert!(log.iter().any(|e| !e.allowed && e.path == "/admin"));
+    assert!(log.iter().any(|e| !e.allowed && e.host == "example.com"));
+
+    // Rules can be cleared while the sandbox runs.
+    manager.set_network(&id, Policy::default()).await.unwrap();
+    let denied = run("https://localhost:{hp}/auth").await;
+    assert!(!denied.contains("authorized"), "{denied}");
+    manager.destroy(&id).await.unwrap();
+}
+
 fn docker_backend_with(socket_dir: Option<PathBuf>) -> Option<DockerBackend> {
     let (Some(_), Some(agent)) = (env("EKANT_TEST_DOCKER"), env("EKANT_AGENT_PATH")) else {
         eprintln!("skipped: set EKANT_TEST_DOCKER=1 and EKANT_AGENT_PATH");
@@ -172,14 +262,36 @@ fn docker_backend_with(socket_dir: Option<PathBuf>) -> Option<DockerBackend> {
 async fn docker_backend() {
     let dir = tempfile::tempdir().unwrap();
     if let Some(backend) = docker_backend_with(Some(dir.path().to_path_buf())) {
-        scenario(Arc::new(backend)).await;
+        let backend: Arc<dyn Backend> = Arc::new(backend);
+        scenario(backend.clone()).await;
+        let image = env("EKANT_TEST_NET_IMAGE").unwrap_or_else(|| "curlimages/curl:8.11.1".into());
+        network_scenario(backend, Some(image)).await;
     }
 }
 
 #[tokio::test]
 async fn docker_backend_exec_only() {
     if let Some(backend) = docker_backend_with(None) {
-        scenario(Arc::new(backend)).await;
+        let backend: Arc<dyn Backend> = Arc::new(backend);
+        scenario(backend.clone()).await;
+        // `docker exec` has no channel for outbound connections.
+        let manager = Manager::new(backend, Limits::default());
+        let err = manager
+            .create(CreateOptions {
+                network: Some(Policy {
+                    allow: vec![AllowRule {
+                        host: "example.com".into(),
+                        methods: vec![],
+                        paths: vec![],
+                        ports: vec![],
+                    }],
+                    secrets: vec![],
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ManagerError::Invalid(_)), "{err}");
     }
 }
 
@@ -200,5 +312,10 @@ async fn firecracker_backend() {
         boot_timeout: Duration::from_secs(30),
         snapshots: true,
     });
-    scenario(Arc::new(backend)).await;
+    let backend: Arc<dyn Backend> = Arc::new(backend);
+    scenario(backend.clone()).await;
+    // The CI root filesystem is built from an image with curl.
+    if env("EKANT_TEST_NETWORK").is_some() {
+        network_scenario(backend, None).await;
+    }
 }
