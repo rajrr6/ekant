@@ -64,6 +64,11 @@ jobs:
         run: |
           cargo build --release --locked -p ekant
           scripts/cluster-smoke.sh target/release/ekant "target/$MUSL/release/ekant-agent"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Python and TypeScript clients, and the MCP server
+        run: scripts/sdk-tests.sh target/release/ekant "target/$MUSL/release/ekant-agent"
       - name: Benchmark
         run: |
           cargo build --release --locked -p ekant

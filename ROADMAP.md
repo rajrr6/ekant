@@ -18,7 +18,7 @@ Ekant grows in eight phases. Each one ends with tests in CI.
    sandboxes from saved templates.
 6. **Many machines** (done): spread sandboxes over several hosts without
    Kubernetes.
-7. **SDKs**: Python and TypeScript clients, and an MCP server so any agent
+7. **SDKs** (done): Python and TypeScript clients, and an MCP server so any agent
    can use Ekant as a tool.
 8. **Release**: dashboard, documentation, a security review and v0.1.0 on
    crates.io.
