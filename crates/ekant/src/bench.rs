@@ -97,7 +97,9 @@ impl Report {
                 ms(self.parallel_total)
             ));
         }
-        if let Some(mb) = self.memory_per_sandbox_mb {
+        // Snapshot restores share memory pages with the page cache, which this
+        // simple measure cannot see, so very small results are left out.
+        if let Some(mb) = self.memory_per_sandbox_mb.filter(|mb| *mb >= 1.0) {
             out.push_str(&format!("- Host memory per idle sandbox: about {mb:.0} MiB\n"));
         }
         out

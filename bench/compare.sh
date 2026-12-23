@@ -33,7 +33,10 @@ echo
 echo "| Start, run \`true\`, remove | p50 | p95 | Runs |"
 echo "|---|---|---|---|"
 measure "Docker (runc), \`docker run --rm\`" docker run --rm --network none "$image" true
-if docker run --rm --runtime=runsc --network none "$image" dmesg 2> /dev/null | grep -qi gvisor; then
+# gVisor reports its own kernel version, so a different one inside means it
+# really ran.
+inner=$(docker run --rm --runtime=runsc --network none "$image" uname -r 2> /dev/null)
+if [ -n "$inner" ] && [ "$inner" != "$(uname -r)" ]; then
   measure "gVisor (runsc), \`docker run --runtime=runsc\`" docker run --rm --runtime=runsc --network none "$image" true
 else
   echo "| gVisor (runsc) | not installed, or did not start | | |"

@@ -93,6 +93,24 @@ ekant bench --backend firecracker --kernel ... --rootfs ...                     
 bench/compare.sh                                                                 # Docker, gVisor, Microsandbox
 ```
 
+First numbers from CI (GitHub's standard Linux runner, nested
+virtualization, December 2026):
+
+| Start, run `true`, remove | p50 |
+|---|---|
+| Ekant, Firecracker restored from a snapshot | 78 ms |
+| Ekant, Docker backend | 169 ms |
+| `docker run --rm` | 174 ms |
+| Ekant, Firecracker cold boot | 1111 ms |
+| Microsandbox, `msb run` | 1566 ms |
+
+| Other measures | Firecracker (snapshot) | Docker backend |
+|---|---|---|
+| Start a sandbox | 35 ms | 121 ms |
+| Command round trip | 1.2 ms | 0.4 ms (`docker exec`: 59 ms) |
+| Hand out from the warm pool | 0.02 ms | 0.03 ms |
+| Sandboxes started per second, 10 at once | 72 | 22 |
+
 `ekant bench` prints a Markdown table: time to start a sandbox, its first
 command, a full start-run-remove cycle, a command round trip, a hand-out
 from the warm pool, and how many sandboxes start per second. CI runs it on
